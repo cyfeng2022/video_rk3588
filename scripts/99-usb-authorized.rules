@@ -1,0 +1,15 @@
+# USB authorized 文件权限规则
+# 让 firefly 用户可写 /sys/bus/usb/devices/*/authorized
+# 用于 video_pipeline 在 USB 断流时执行软件重置（接近物理拔插效果）
+#
+# 原理：USB 设备添加时，udev 自动执行 chmod 666 authorized
+# 这样 video_pipeline 进程无需 root 即可写 authorized=0/1 实现软件重连
+#
+# 安装方法：
+#   sudo cp 99-usb-authorized.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger --subsystem-match=usb --action=add
+
+# 所有 USB 设备添加/绑定时，设置 authorized 文件权限为 666
+SUBSYSTEM=="usb", ACTION=="add", RUN+="/bin/chmod 666 /sys$env{DEVPATH}/authorized"
+SUBSYSTEM=="usb", ACTION=="bind", RUN+="/bin/chmod 666 /sys$env{DEVPATH}/authorized"

@@ -1,0 +1,101 @@
+{
+    "log": {
+        "enable_console": true,
+        "enable_file": true,
+        "file_path": "./logs/video_streamer.log",
+        "max_file_size_mb": 50,
+        "max_files": 5,
+        "log_level": "info"
+    },
+    "watchdog": {
+        "enabled": false,
+        "timeout_seconds": 10,
+        "device_path": "/dev/watchdog0",
+        "use_hw_watchdog": false
+    },
+    "heartbeat": {
+        "interval_seconds": 60,
+        "port": 5000,
+        "device_id": "SN0001"
+    },
+    "channels": [
+        {
+            "name": "dvs_camera",
+            "enabled": true,
+            "type": "dvs",
+            "dvs": {
+                "mock": false,
+                "mock_events_per_sec": 9000000,
+                "mode": "async",
+                "serial": "",  
+                "vid": "",      
+                "pid": "",      
+                "sync_batch_time_us": 1000,
+                "width": 1280,
+                "height": 720,
+                "fps": 50,
+                "output_format": "bgr",
+                "pool_size": 6,
+                "event_batch": "512K",
+                "max_buffer_events": "4M",
+                "render_mode": "red_green",
+                "render_brightness": 20,
+                "record_enabled": false,
+                "record_path": "./dvs_recording"
+            },
+            "encoder": {
+                "bitrate": 4000000,
+                "gop": 30,
+                "rc_mode": "cbr",
+                "profile": "high",
+                "level": 4.0,
+                "qp_init": 26,
+                "low_latency": true
+            },
+            "network": {
+                "server_ip": "10.88.103.137",
+                "server_port": 6000,
+                "transport": "udp",
+                "backend": "gst"
+            },
+            "reconnect": {
+                "no_event_threshold": 150,
+                "max_reconnect": 3,
+                "reconnect_delay_s": 2
+            }
+        },
+        {
+            "name": "usb_camera",
+            "enabled": true,
+            "type": "v4l2",
+            "v4l2": {
+                "device": "/dev/v4l/by-id/usb-VOT_VOT_UVC_202505161451-video-index0",
+                "width": 640,
+                "height": 512,
+                "fps": 50,
+                "format": "yuyv"
+            },
+            "encoder": {
+                "bitrate": 4000000,
+                "gop": 50,
+                "rc_mode": "cbr",
+                "profile": "high",
+                "level": 3.0,
+                "qp_init": 26,
+                "low_latency": true
+            },
+            "network": {
+                "server_ip": "10.88.103.137",
+                "server_port": 7000,
+                "transport": "udp",
+                "backend": "gst"
+            },
+            "reconnect": {
+                "select_timeout_ms": 200,
+                "timeout_threshold": 15,
+                "max_reconnect": 5,
+                "reconnect_delay_s": 2
+            }
+        }
+    ]
+}

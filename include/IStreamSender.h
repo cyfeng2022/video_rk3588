@@ -1,0 +1,36 @@
+/*
+ * IStreamSender.h - 码流发送抽象接口
+ *
+ * 统一不同发送后端（自研 socket / GStreamer 等）的公开接口，
+ * 使 Pipeline 可按配置无差别地替换发送实现。
+ *
+ * 接口方法语义与 StreamSender 一致：
+ *   SetLogTag : 设置日志标识
+ *   Init      : 初始化（不立即连接）
+ *   Start     : 启动发送线程，从 in_queue 取包发送
+ *   Stop      : 停止发送线程（处理 EOS 后退出）
+ */
+#ifndef VIDEO_PIPELINE_ISTREAM_SENDER_H
+#define VIDEO_PIPELINE_ISTREAM_SENDER_H
+
+#include "common.h"
+#include <string>
+
+// 网络传输协议（定义在此处，被 StreamSender / GstSender / Pipeline 共用）
+enum class Transport {
+    TCP,    // TCP（可靠传输，默认）
+    UDP,    // UDP（低延迟，允许丢包）
+};
+
+class IStreamSender {
+public:
+    virtual ~IStreamSender() = default;
+
+    virtual void SetLogTag(const std::string& tag) = 0;
+    virtual void Init(const std::string& server_ip, int server_port,
+                      Transport transport = Transport::TCP) = 0;
+    virtual bool Start(BlockingQueue<EncPacket>* in_queue) = 0;
+    virtual void Stop() = 0;
+};
+
+#endif // VIDEO_PIPELINE_ISTREAM_SENDER_H

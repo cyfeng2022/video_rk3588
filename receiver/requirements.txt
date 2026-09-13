@@ -1,0 +1,6 @@
+# 接收端 Python 依赖
+# 安装: pip install -r requirements.txt
+
+av>=10.0              # PyAV - FFmpeg H.264 解码（C层释放GIL）
+opencv-python>=4.5    # 图像显示与处理
+numpy>=1.20           # 数组操作（PyAV/OpenCV 依赖）
