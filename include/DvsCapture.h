@@ -113,6 +113,21 @@ struct DvsConfig {
     int         render_brightness = 8;  // 渲染亮度增益（1~32，默认8，越大越亮越饱和）
     std::string vid;                    // USB Vendor ID（16进制字符串如 "046d"，USB 断流重置定位用）
     std::string pid;                    // USB Product ID（16进制字符串如 "0825"，USB 断流重置定位用）
+    double      event_rate_threshold = 0.0;  // 事件率阈值(MEv/s)；>0 时低于此值视为无数据触发重连
+    // === 矩阵变换（DVS→IR 事件坐标正向映射） ===
+    // 启用后：Accumulate 前对每个事件 (x,y) 做 3x3 矩阵变换，
+    // 画布/dma-buf/下游全部切换为 IR 输出尺寸，保持零拷贝、不引入 OpenCV
+    bool        enable_transform = false;  // 是否启用矩阵变换
+    std::string calib_path;                // 标定 JSON 路径（格式同 dvs_transform_cpp: direction/matrix/dvs_size/ir_size）
+};
+
+// DVS→IR 3x3 透视变换参数（正向映射：事件坐标空间变换）
+struct DvsTransform {
+    double m[3][3] = {{1,0,0},{0,1,0},{0,0,1}};  // DVS→IR 正向矩阵
+    int    dvs_w   = 0;  // 标定 DVS 输入宽（校验用）
+    int    dvs_h   = 0;  // 标定 DVS 输入高（校验用）
+    int    out_w   = 0;  // IR 输出宽度
+    int    out_h   = 0;  // IR 输出高度
 };
 
 class DvsCapture : public IVideoSource {
@@ -132,11 +147,13 @@ public:
     void SetConfig(const DvsConfig& cfg);
 
     // 配置重连/超时参数（Open 前调用，可选；缺省用内置默认值）
-    //   no_event_threshold : 连续无事件帧数阈值，超过触发 SDK 重连
-    //   max_reconnect      : 最大 SDK 重连次数
-    //   reconnect_delay_s  : 重连基础延迟(s)，实际 = base + 已重试次数
-    void SetReconnectParams(int no_event_threshold, int max_reconnect,
-                            int reconnect_delay_s) {
+    //   strategy           : "sdk"(SDK 级重连) 或 "reboot"(检测到断连直接系统重启)
+    //   no_event_threshold : 连续无事件帧数阈值，超过触发重连
+    //   max_reconnect      : 最大 SDK 重连次数（strategy="reboot" 时不生效）
+    //   reconnect_delay_s  : 重连基础延迟(s)（strategy="reboot" 时不生效）
+    void SetReconnectParams(const std::string& strategy, int no_event_threshold,
+                            int max_reconnect, int reconnect_delay_s) {
+        strategy_           = (strategy == "reboot") ? Strategy::kReboot : Strategy::kSdk;
         no_event_threshold_ = std::max(1, no_event_threshold);
         max_reconnect_      = std::max(0, max_reconnect);
         reconnect_delay_s_  = std::max(0, reconnect_delay_s);
@@ -148,6 +165,12 @@ public:
     void Stop() override;
     const FrameInfo& GetFrameInfo() const override { return info_; }
     void SetWatchdogFeed(std::function<void()> cb) override { watchdog_feed_ = std::move(cb); }
+
+    // === 检测门控扩展 ===
+    // 设置检测帧输出队列：CaptureLoop 每帧同时喂入此队列(非阻塞,满则丢)
+    void SetDetectionQueue(BlockingQueue<Frame>* q) override { det_queue_ = q; }
+    // 设置推流门控：true=向 cap_queue Push(推流)，false=跳过 Push(下游 idle)
+    void SetStreamGate(std::atomic<bool>* gate) override { stream_gate_ = gate; }
 
 private:
     void CaptureLoop();
@@ -178,13 +201,33 @@ private:
     std::unique_ptr<IEventRenderer>      renderer_;
     std::unique_ptr<DvsEvent[]>          event_buf_;
 
+    // 重连策略
+    enum class Strategy { kSdk, kReboot };
+    Strategy strategy_               = Strategy::kSdk;
+
     // SDK 重连状态
     int     no_event_frames_    = 0;     // 连续无事件帧数
     int     reconnect_count_    = 0;      // SDK 重连尝试次数
+    int     low_bw_count_       = 0;      // 带宽过低连续次数(每3s统计一次,5次=15s)
+    // 陈旧缓存检测：断连后 GetStatistic 返回最后缓存值，计数不再增长
+    // 停滞按"连续时长(秒)"判定，任何有事件的帧都会清零，保证停滞必须连续
+    uint64_t last_events_count_  = 0;      // 上一帧 SDK 统计事件计数
+    bool     stat_stall_active_  = false;  // 是否正在累计停滞时长
+    std::chrono::steady_clock::time_point stat_stall_begin_{};  // 停滞计时起点
+    double   stat_stall_s_       = 0.0;    // 当前已连续停滞秒数（判定与日志用）
+    double   stat_stall_timeout_s_ = 2.0;  // 停滞判定阈值(s)：连续停滞达到它才触发
     // 可配置的重连/超时参数（默认值；由 SetReconnectParams 覆盖）
     int     no_event_threshold_  = 150;  // 连续无事件帧数阈值（150帧 ≈ 3s@50fps）
     int     max_reconnect_       = 3;     // 最大 SDK 重连次数
     int     reconnect_delay_s_   = 2;     // 重连基础延迟(s)，实际 = base + 已重试次数
+
+    // === 矩阵变换（DVS→IR 事件坐标正向映射） ===
+    // 加载标定 JSON（格式同 dvs_transform_cpp）；校验 dvs_size 与传感器尺寸一致
+    bool LoadTransform(const std::string& path);
+    // 对事件批次做正向坐标变换（原位压缩，返回有效事件数；越界/退化事件丢弃）
+    size_t ApplyTransform(DvsEvent* events, size_t count);
+    bool          transform_enabled_ = false;
+    DvsTransform  transform_;
 
     // dma-buf 池（预分配 + mmap，循环复用）
     struct PoolEntry {
@@ -210,6 +253,10 @@ private:
     std::string              log_tag_ = "DVS";
 
     std::function<void()>    watchdog_feed_;
+
+    // === 检测门控成员 ===
+    BlockingQueue<Frame>*    det_queue_   = nullptr;  // 检测帧输出队列(可选)
+    std::atomic<bool>*       stream_gate_ = nullptr;  // 推流门控(可选)
 };
 
 // === 默认事件渲染器：BGR 伪彩色 ===

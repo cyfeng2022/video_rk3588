@@ -3,6 +3,7 @@
  */
 #include "VideoCapture.h"
 #include "Logger.h"
+#include "WatchdogManager.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -136,10 +137,26 @@ bool VideoCapture::SetFormat() {
     // 读取实际生效的格式（驱动可能调整尺寸）
     info_.width = vfmt.fmt.pix.width;
     info_.height = vfmt.fmt.pix.height;
-    // RGA/MPP 对 stride 有对齐要求，这里记录对齐后的 stride
-    int align = 16;
-    info_.stride_w = AlignUp(info_.width, align);
-    info_.stride_h = AlignUp(info_.height, align);
+    // stride 必须取驱动返回的 bytesperline 反推，不能用 AlignUp(width,16) 猜测
+    // 原因：驱动对齐规则与像素格式相关（YUYV=2bpp, BGR=3bpp, NV12=1.5bpp），
+    //   且可能对齐到 32/64 字节边界，AlignUp(16) 与驱动不一致会导致 RGA 按错误行宽读取 → 撕裂
+    // RGA im2d 的 width/height 参数是像素跨距（非字节），驱动内部按格式自动乘 bpp
+    int bpl = vfmt.fmt.pix.bytesperline;
+    float bpp_f = BytesPerPixel(info_.format);
+    if (bpl > 0 && bpp_f > 0) {
+        // bytesperline / bpp = 像素跨距（整数除法，YUYV=2/BGR=3 可整除）
+        info_.stride_w = (int)(bpl / bpp_f);
+    } else {
+        info_.stride_w = info_.width;  // fallback：无 bytesperline 时用 width
+    }
+    // ver_stride：NV12 等格式需 16/32 对齐，用驱动 height 对齐到 16（MPP 要求）
+    // 水平已由 bytesperline 保证，垂直对齐主要影响 MPP 的 plane 分配
+    info_.stride_h = AlignUp(info_.height, 16);
+    // 预期每帧字节数（诊断用）：驱动实际 bytesperline × height
+    // 用于 DQBUF 后检查 bytesused 完整性，USB 传输不完整会产生亮条/撕裂
+    expected_bytesused_ = (size_t)bpl * info_.height;
+    LOG_INFO("format: {}x{} bpl={} stride_w={} (bpp={:.1f}) expected_bytesused={}",
+             info_.width, info_.height, bpl, info_.stride_w, bpp_f, expected_bytesused_);
     return true;
 }
 
@@ -264,16 +281,25 @@ void VideoCapture::CaptureLoop() {
         int r = ::select(fd_ + 1, &fds, nullptr, nullptr, &tv);
         if (r < 0) {
             if (errno == EINTR) continue;
-            LOG_ERROR("[{}] select failed: {}, attempting reconnect", log_tag_, strerror(errno));
+            if (!running_) break;  // 关停中，静默退出
+            LOG_ERROR("[{}] select failed: {}, attempting recovery", log_tag_, strerror(errno));
+            if (strategy_ == Strategy::kReboot) {
+                LOG_ERROR("[{}] V4L2 select failed, strategy=reboot, rebooting system", log_tag_);
+                WatchdogManager::HardRebootNow();  // 不返回
+            }
             if (!Reopen()) break;
             continue;
         }
         if (r == 0) {
             // 连续超时计数，达到阈值触发重连
             if (++timeout_count_ >= timeout_threshold_) {
-                LOG_ERROR("[{}] capture timeout x{} (USB may be disconnected), attempting reconnect",
+                LOG_ERROR("[{}] capture timeout x{} (USB may be disconnected), attempting recovery",
                          log_tag_, timeout_count_);
                 timeout_count_ = 0;
+                if (strategy_ == Strategy::kReboot) {
+                    LOG_ERROR("[{}] V4L2 timeout, strategy=reboot, rebooting system", log_tag_);
+                    WatchdogManager::HardRebootNow();  // 不返回
+                }
                 if (!Reopen()) break;
             } else {
                 LOG_WARN("[{}] capture timeout (count={}/{})", log_tag_,
@@ -290,10 +316,51 @@ void VideoCapture::CaptureLoop() {
         buf.memory = V4L2_MEMORY_MMAP;
         if (::ioctl(fd_, VIDIOC_DQBUF, &buf) < 0) {
             if (errno == EAGAIN) continue;
-            LOG_ERROR("[{}] VIDIOC_DQBUF failed: {}, attempting reconnect", log_tag_, strerror(errno));
+            if (!running_) break;  // 关停中 STREAMOFF 引发的 EINVAL，正常退出不走重连
+            LOG_ERROR("[{}] VIDIOC_DQBUF failed: {}, attempting recovery", log_tag_, strerror(errno));
+            if (strategy_ == Strategy::kReboot) {
+                LOG_ERROR("[{}] V4L2 DQBUF failed, strategy=reboot, rebooting system", log_tag_);
+                WatchdogManager::HardRebootNow();  // 不返回
+            }
             if (!Reopen()) break;
             continue;
         }
+
+        // === 帧诊断（移植自 v4l_capture.cpp）===
+        // 诊断 1：V4L2_BUF_FLAG_ERROR 检查（信号丢失、同步错误等），坏帧跳过不进编码器
+        if (buf.flags & V4L2_BUF_FLAG_ERROR) {
+            stat_error_flag_++;
+            LOG_WARN("[{}] V4L2 buf[{}] error flag 0x{:x}, requeue (count={})",
+                     log_tag_, buf.index, buf.flags, stat_error_flag_);
+            QueueBuffer(buf.index);  // 归还队列，不交给下游
+            continue;
+        }
+
+        // 诊断 2：sequence 连续性检查（内核丢帧检测）
+        // V4L2 每采集一帧 sequence += 1，不连续说明内核丢帧（USB 带宽不足/sensor 丢行）
+        if (has_last_seq_) {
+            uint32_t expected_seq = last_sequence_ + 1;
+            if (buf.sequence != expected_seq) {
+                uint32_t lost = (buf.sequence > expected_seq)
+                                ? (buf.sequence - expected_seq) : 0;
+                stat_dropped_ += lost;
+                LOG_WARN("[{}] frame drop! seq {} -> {} (lost {})",
+                         log_tag_, last_sequence_, buf.sequence, lost);
+            }
+        }
+        last_sequence_ = buf.sequence;
+        has_last_seq_  = true;
+
+        // 诊断 3：bytesused 完整性检查
+        // 小于预期说明 USB 传输不完整，会产生亮条/撕裂
+        if (expected_bytesused_ > 0 && buf.bytesused < expected_bytesused_) {
+            stat_incomplete_++;
+            if (stat_incomplete_ <= 5 || stat_incomplete_ % 100 == 0) {
+                LOG_WARN("[{}] incomplete frame! bytesused={} expected={} (seq={})",
+                         log_tag_, buf.bytesused, expected_bytesused_, buf.sequence);
+            }
+        }
+
         // 成功取帧：重置超时计数
         timeout_count_ = 0;
         auto dq_t1 = std::chrono::steady_clock::now();
@@ -360,15 +427,18 @@ void VideoCapture::CaptureLoop() {
         stat_frames_++;
         if (watchdog_feed_) watchdog_feed_();
 
-        // 每秒输出耗时统计
+        // 每3秒输出耗时统计 + 诊断摘要
         auto now = std::chrono::steady_clock::now();
-        if (now - stat_last_ >= std::chrono::seconds(1)) {
+        if (now - stat_last_ >= std::chrono::seconds(3)) {
             uint64_t total_fail = GetTotalQbufFailCount();
-            if (total_fail > 0) {
-                // 聚合日志：每秒最多输出一次 QBUF 错误摘要
-                LOG_WARN("[{}] V4L2 stats: {} fps, dqbuf={}ms, qbuf_fail={} (check details with GetQbufFailCount)",
+            // 正常路径无异常时用 INFO；有任一诊断计数 > 0 时升级为 WARN
+            bool has_diag = (stat_dropped_ > 0 || stat_incomplete_ > 0 ||
+                             stat_error_flag_ > 0 || total_fail > 0);
+            if (has_diag) {
+                LOG_WARN("[{}] V4L2 stats: {} fps, dqbuf={}ms, drops={}, incomplete={}, err_flag={}, qbuf_fail={}",
                          log_tag_, stat_frames_,
-                         stat_dqbuf_us_ / 1000.0, total_fail);
+                         stat_dqbuf_us_ / 1000.0,
+                         stat_dropped_, stat_incomplete_, stat_error_flag_, total_fail);
             } else {
                 LOG_INFO("[{}] V4L2 stats: {} fps, dqbuf={}ms",
                          log_tag_, stat_frames_,
@@ -376,6 +446,9 @@ void VideoCapture::CaptureLoop() {
             }
             stat_frames_ = 0;
             stat_dqbuf_us_ = 0;
+            stat_dropped_ = 0;
+            stat_incomplete_ = 0;
+            stat_error_flag_ = 0;
             stat_last_ = now;
         }
     }
@@ -445,6 +518,9 @@ void VideoCapture::CleanupDevice() {
 }
 
 bool VideoCapture::Reopen() {
+    // Stop() 已触发时禁止进入重连：STREAMOFF 会让阻塞的 DQBUF 返回 EINVAL，
+    // 若不拦截，关停时会误走一遍 reconnect + USB reset + 等待流程
+    if (!running_) return false;
     LOG_WARN("[{}] USB reconnect attempt {}/{}", log_tag_, reconnect_count_ + 1, max_reconnect_);
 
     // === 关键改进：先尝试 USB 软件重置（接近物理拔插效果）===
@@ -525,6 +601,7 @@ bool VideoCapture::Reopen() {
     reconnect_count_ = 0;
     timeout_count_ = 0;
     stat_last_ = std::chrono::steady_clock::now();
+    has_last_seq_ = false;  // 重连后 sequence 重新计数，避免误报丢帧
     return true;
 }
 
@@ -690,21 +767,26 @@ std::string VideoCapture::FindUsbSysPath() {
     char resolved[PATH_MAX];
     if (::realpath(full_path.c_str(), resolved) != nullptr) {
         std::string resolved_str(resolved);
-        // 验证是否是 USB 设备（包含 idVendor 文件）
-        std::string check_vendor = resolved_str + "/idVendor";
-        if (::access(check_vendor.c_str(), F_OK) == 0) {
-            // resolved_str 可能是 /sys/devices/.../1-1.2 形式
+        // /sys/class/video4linux/videoN/device 通常指向 USB *接口* 目录（如 3-1.2:1.0），
+        // 而 idVendor/idProduct/authorized 位于其父级的 USB *设备* 目录（如 3-1.2）。
+        // 沿父目录向上查找，直到发现含 idVendor 的设备目录（不越过 /sys/devices 顶层）
+        std::string dev_dir = resolved_str;
+        while (dev_dir.rfind("/sys/devices/", 0) == 0 &&
+               ::access((dev_dir + "/idVendor").c_str(), F_OK) != 0) {
+            size_t slash = dev_dir.find_last_of('/');
+            if (slash == std::string::npos || slash <= strlen("/sys/devices")) break;
+            dev_dir.resize(slash);
+        }
+        if (::access((dev_dir + "/idVendor").c_str(), F_OK) == 0) {
             // 尝试 /sys/bus/usb/devices/X-Y 形式（authorized 在该路径下也可写）
-            // 取末尾的设备名（如 1-1.2）
-            std::string dev_name = resolved_str;
-            size_t slash = dev_name.find_last_of('/');
-            if (slash != std::string::npos) dev_name = dev_name.substr(slash + 1);
+            // 取末尾的设备名（如 1-1.2 或 3-1.2）
+            std::string dev_name = dev_dir.substr(dev_dir.find_last_of('/') + 1);
             std::string bus_path = "/sys/bus/usb/devices/" + dev_name;
             if (::access((bus_path + "/authorized").c_str(), F_OK) == 0) {
                 return bus_path;
             }
-            // 回退到 realpath 解析的路径
-            return resolved_str;
+            // 回退到 realpath 解析的设备目录
+            return dev_dir;
         }
         LOG_WARN("[{}] resolved path {} has no idVendor, not a USB device", log_tag_, resolved_str);
     }

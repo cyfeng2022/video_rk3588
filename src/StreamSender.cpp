@@ -276,9 +276,9 @@ void StreamSender::SendLoop() {
             stat_bytes_ += pkt.size + 17;  // data + header(4+4+8+1)
         }
 
-        // 每秒输出耗时统计
+        // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
-        if (now - stat_last_ >= std::chrono::seconds(1)) {
+        if (now - stat_last_ >= std::chrono::seconds(3)) {
             double throughput = stat_bytes_ / 1024.0;  // KB/s
             LOG_INFO("[{}] NET stats: {} pkts, send={}ms, {} KB/s{}",
                      log_tag_, stat_packets_,

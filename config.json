@@ -8,7 +8,7 @@
         "log_level": "info"
     },
     "watchdog": {
-        "enabled": false,
+        "enabled": true,
         "timeout_seconds": 10,
         "device_path": "/dev/watchdog0",
         "use_hw_watchdog": false
@@ -18,22 +18,44 @@
         "port": 5000,
         "device_id": "SN0001"
     },
+    "remote_command": {
+        "enabled": true,
+        "port": 9091,
+        "token": ""
+    },
+    "detection": {
+        "enabled": false,
+        "mode": "event_count",
+        "model_path": "./yolov5s.rknn",
+        "confidence_threshold": 0.5,
+        "event_count_threshold": 300000,
+        "target_persist_sec": 1,
+        "no_target_persist_sec": 30
+    },
+    "network": {
+        "server_ip": "10.88.103.162",
+        "port_base": 6000,
+        "port_stride": 2,
+        "transport": "udp",
+        "backend": "gst"
+    },
     "channels": [
         {
             "name": "dvs_camera",
-            "enabled": true,
+            "enabled": false,
             "type": "dvs",
             "dvs": {
                 "mock": false,
                 "mock_events_per_sec": 9000000,
                 "mode": "async",
-                "serial": "",  
-                "vid": "",      
-                "pid": "",      
+                "serial": "",
+                "vid": "",
+                "pid": "",
+                "event_rate_threshold": 0.05,
                 "sync_batch_time_us": 1000,
                 "width": 1280,
                 "height": 720,
-                "fps": 50,
+                "fps": 30,
                 "output_format": "bgr",
                 "pool_size": 6,
                 "event_batch": "512K",
@@ -41,7 +63,9 @@
                 "render_mode": "red_green",
                 "render_brightness": 20,
                 "record_enabled": false,
-                "record_path": "./dvs_recording"
+                "record_path": "./dvs_recording",
+                "enable_transform": false,
+                "calib_path": "./dvs_to_ir_calibration.json"
             },
             "encoder": {
                 "bitrate": 4000000,
@@ -53,13 +77,11 @@
                 "low_latency": true
             },
             "network": {
-                "server_ip": "10.88.103.137",
-                "server_port": 6000,
-                "transport": "udp",
-                "backend": "gst"
+                "port_offset": 0
             },
             "reconnect": {
-                "no_event_threshold": 150,
+                "strategy": "reboot",
+                "no_event_threshold": 50,
                 "max_reconnect": 3,
                 "reconnect_delay_s": 2
             }
@@ -69,7 +91,7 @@
             "enabled": true,
             "type": "v4l2",
             "v4l2": {
-                "device": "/dev/v4l/by-id/usb-VOT_VOT_UVC_202505161451-video-index0",
+                "device": "/dev/v4l/by-id/usb-VOT-VOT_UVC_202505161451-video-index0",
                 "width": 640,
                 "height": 512,
                 "fps": 50,
@@ -85,12 +107,10 @@
                 "low_latency": true
             },
             "network": {
-                "server_ip": "10.88.103.137",
-                "server_port": 7000,
-                "transport": "udp",
-                "backend": "gst"
+                "port_offset": 1
             },
             "reconnect": {
+                "strategy": "reboot",
                 "select_timeout_ms": 200,
                 "timeout_threshold": 15,
                 "max_reconnect": 5,

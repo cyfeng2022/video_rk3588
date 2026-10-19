@@ -22,6 +22,7 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <functional>
 
 struct WatchdogConfig {
     bool        enabled            = true;
@@ -57,6 +58,10 @@ public:
 
     // 停止监控线程
     void Stop();
+
+    // 执行硬重启: 先落盘日志+sync,再 reboot() 系统调用(需 root/CAP_SYS_BOOT)。
+    // 成功路径不返回; 失败(如权限不足 EPERM)会记录错误到 stderr 与日志文件后 _exit(1)。
+    static void HardRebootNow();
 
 private:
     void MonitorLoop();

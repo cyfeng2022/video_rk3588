@@ -48,6 +48,7 @@ struct ChannelConfig {
         std::string serial;                        // 相机序列号（空=第一个，SDK 内部匹配用）
         std::string vid;                           // USB Vendor ID（16进制字符串如 "046d"，用于 USB 断流重置定位）
         std::string pid;                           // USB Product ID（16进制字符串如 "0825"，用于 USB 断流重置定位）
+        double      event_rate_threshold = 0.0;    // 事件率阈值(MEv/s)；>0 时低于此值视为无数据触发重连
         uint32_t    sync_batch_time_us  = 1000;     // 同步模式事件间隔(μs)
         int         width              = 1280;
         int         height             = 720;
@@ -62,6 +63,8 @@ struct ChannelConfig {
         std::string record_path        = "dvs_recording";  // 录制文件路径前缀（自动追加时间戳和.raw）
         std::string config_params_path = "./dvs_config_params.json";   // 相机配置参数文件路径
         std::string export_config_path = "./read_camera_config.json";  // 相机配置导出路径
+        bool        enable_transform   = false;  // 启用 DVS→IR 矩阵变换（事件坐标正向映射）
+        std::string calib_path;                   // 标定 JSON 路径（格式同 dvs_transform_cpp）
     } dvs;
 
     // 编码参数
@@ -78,18 +81,21 @@ struct ChannelConfig {
     // 网络参数
     struct Network {
         std::string server_ip   = "192.168.1.100";
-        int         server_port  = 8080;
+        int         server_port  = 0;        // 0=未设置,需从顶层 network 派生
+        int         port_offset  = 0;        // 端口偏移(相对 port_base + stride×device_index)
         std::string transport   = "tcp";     // 传输协议: tcp / udp
         std::string backend     = "socket";  // 发送后端: socket / gst
     } network;
 
     // 重连/超时参数（USB 断流恢复策略，可选；缺省用各 source 内置默认值）
+    //   strategy           : "sdk"(默认,SDK 级重连) 或 "reboot"(检测到断连直接系统重启)
     //   select_timeout_ms : v4l2 select 超时(ms)，缩短可加速线程退出
     //   timeout_threshold  : v4l2 连续超时几次触发重连
-    //   no_event_threshold : dvs 连续无事件帧数阈值，超过触发 SDK 重连
-    //   max_reconnect      : 最大重连次数（超过则退出线程，交由 watchdog）
-    //   reconnect_delay_s  : 重连基础延迟(s)，实际 = base + 已重试次数
+    //   no_event_threshold : dvs 连续无事件帧数阈值，超过触发重连
+    //   max_reconnect      : 最大 SDK 重连次数（超过则退出线程，交由 watchdog）；strategy="reboot" 时不生效
+    //   reconnect_delay_s  : 重连基础延迟(s)，实际 = base + 已重试次数；strategy="reboot" 时不生效
     struct Reconnect {
+        std::string strategy           = "sdk";
         int select_timeout_ms  = 200;
         int timeout_threshold  = 15;
         int no_event_threshold = 150;
@@ -104,12 +110,46 @@ struct AppConfig {
     std::vector<ChannelConfig>      channels;
     WatchdogConfig                  watchdog;
 
+    // 顶层默认网络配置（channel.network 未显式设置的字段会从这里继承）
+    // 多设备部署：channel.server_port 未设置(=0)时,按 device_id 派生端口
+    //   派生公式: port = port_base + port_stride × (device_index - 1) + port_offset
+    //   device_index 从 heartbeat.device_id 提取数字 (SN0001→1, SN0002→2)
+    struct NetworkConfig {
+        std::string server_ip;                 // 默认服务器 IP（空=不继承）
+        int         port_base    = 0;          // 端口基址(0=不派生)
+        int         port_stride  = 2;          // 每台设备占用的端口数
+        std::string transport;                 // 默认传输协议（空=不继承）
+        std::string backend;                   // 默认发送后端（空=不继承）
+    } network;
+
     // 设备心跳：定时向各通道 server_ip 的独立端口发 UDP 包，告知服务器设备在线
     struct Heartbeat {
         int           interval_seconds = 5;     // 心跳发送间隔(秒)
         int           port             = 9090;  // 心跳独立端口(0=禁用心跳)
         std::string   device_id        = "SN0001"; // 设备序列号，服务器据此识别设备
     } heartbeat;
+
+    // 远程指令：监听 UDP 端口接收服务器指令（如 reboot），与心跳对称（心跳=发，指令=收）
+    // 指令格式: cmd:device_id[:token]，例: "reboot:SN0001" / "reboot:ALL"
+    struct RemoteCommand {
+        bool        enabled = false;    // 是否启用远程指令（默认关闭）
+        int         port    = 9091;     // 指令监听端口（独立于心跳端口）
+        std::string token;              // 可选明文口令，非空时指令必须携带匹配
+    } remote_command;
+
+    // 检测门控：DVS 帧先做目标检测，有目标才推两路流
+    struct Detection {
+        bool        enabled              = false;   // 是否启用检测门控(false=退化为持续推流)
+        std::string mode                 = "rknn";  // 识别方式: "rknn"(NPU推理) / "event_count"(事件量阈值)
+        // rknn 模式参数
+        std::string model_path           = "";      // RKNN 模型路径(.rknn)
+        float       confidence_threshold = 0.5f;   // 检测置信度阈值
+        // event_count 模式参数(事件率阈值,单位: events/sec)
+        uint32_t    event_count_threshold = 500000; // SDK 事件率超过此值判定有目标
+        // 滞回参数(两种模式共用,基于时间持续判断,避免帧率波动影响)
+        int         target_persist_sec   = 3;       // 持续有目标 N 秒→开启推流
+        int         no_target_persist_sec= 30;      // 持续无目标 N 秒→关闭推流
+    } detection;
 };
 
 // ===== 配置加载器 =====
@@ -127,6 +167,11 @@ private:
     void ParseChannels(const nlohmann::json& j);
     void ParseWatchdog(const nlohmann::json& j);
     void ParseHeartbeat(const nlohmann::json& j);
+    void ParseRemoteCommand(const nlohmann::json& j);
+    void ParseDetection(const nlohmann::json& j);
+    void ParseNetwork(const nlohmann::json& j);
+    // 端口派生：channel.server_port==0 时按 device_id 从顶层 network 派生
+    void DerivePorts();
 
     // 必填字段校验：返回 false 表示校验失败，err 描述具体问题
     bool Validate(std::string& err) const;

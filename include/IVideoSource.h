@@ -10,6 +10,7 @@
 
 #include "common.h"
 #include <functional>
+#include <atomic>
 
 class IVideoSource {
 public:
@@ -29,6 +30,15 @@ public:
 
     // 设置看门狗喂狗回调（每产出一帧时调用）
     virtual void SetWatchdogFeed(std::function<void()> cb) { (void)cb; }
+
+    // 设置日志标识（统一标识该数据源的日志输出，子类可覆写）
+    virtual void SetLogTag(const std::string& tag) { (void)tag; }
+
+    // === 检测门控扩展（仅 DvsCapture 覆写，其他数据源忽略）===
+    // 设置检测帧输出队列：数据源产出的帧同时喂入此队列供检测器消费
+    virtual void SetDetectionQueue(BlockingQueue<Frame>* q) { (void)q; }
+    // 设置推流门控：门控关闭时数据源跳过向 cap_queue Push（下游 idle），仅继续检测
+    virtual void SetStreamGate(std::atomic<bool>* gate) { (void)gate; }
 };
 
 #endif // VIDEO_PIPELINE_IVIDEO_SOURCE_H

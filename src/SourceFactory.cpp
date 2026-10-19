@@ -43,7 +43,8 @@ static std::unique_ptr<IVideoSource> CreateV4l2Source(const ChannelConfig& ch) {
     auto cap = std::make_unique<VideoCapture>();
     cap->SetConfig(ch.v4l2.device, ch.v4l2.width, ch.v4l2.height,
                    ParseFormat(ch.v4l2.format), ch.v4l2.fps);
-    cap->SetReconnectParams(ch.reconnect.select_timeout_ms,
+    cap->SetReconnectParams(ch.reconnect.strategy,
+                            ch.reconnect.select_timeout_ms,
                             ch.reconnect.timeout_threshold,
                             ch.reconnect.max_reconnect,
                             ch.reconnect.reconnect_delay_s);

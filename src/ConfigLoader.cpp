@@ -5,6 +5,7 @@
 #include "Pipeline.h"
 
 #include <fstream>
+#include <cctype>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -55,6 +56,12 @@ bool ConfigLoader::Load(const std::string& path) {
         ParseChannels(j);
         ParseWatchdog(j);
         ParseHeartbeat(j);
+        ParseRemoteCommand(j);
+        ParseDetection(j);
+        ParseNetwork(j);
+
+        // === 端口派生：channel.server_port==0 时按 device_id 从顶层 network 派生 ===
+        DerivePorts();
 
         // === 必填字段校验：缺失关键字段立即报错退出，避免运行时崩溃 ===
         std::string err;
@@ -106,7 +113,7 @@ bool ConfigLoader::Validate(std::string& err) const {
             return false;
         }
         if (ch.network.server_port == 0) {
-            err = prefix + ": network.server_port is 0 (invalid)";
+            err = prefix + ": network.server_port is 0 (set server_port or add top-level network.port_base for derivation)";
             return false;
         }
         // 编码器配置必填
@@ -121,6 +128,11 @@ bool ConfigLoader::Validate(std::string& err) const {
             err = "heartbeat.interval_seconds must be > 0 when heartbeat is enabled";
             return false;
         }
+    }
+    // 远程指令配置校验（如启用）
+    if (config_.remote_command.enabled && config_.remote_command.port <= 0) {
+        err = "remote_command.port must be > 0 when remote_command is enabled";
+        return false;
     }
     return true;
 }
@@ -189,6 +201,7 @@ void ConfigLoader::ParseChannels(const json& j) {
             GetVal(v, "serial",              ch.dvs.serial);
             GetVal(v, "vid",                 ch.dvs.vid);
             GetVal(v, "pid",                 ch.dvs.pid);
+            GetVal(v, "event_rate_threshold", ch.dvs.event_rate_threshold);
             GetVal(v, "sync_batch_time_us",  ch.dvs.sync_batch_time_us);
             GetVal(v, "width",               ch.dvs.width);
             GetVal(v, "height",              ch.dvs.height);
@@ -203,6 +216,8 @@ void ConfigLoader::ParseChannels(const json& j) {
             GetVal(v, "record_path",         ch.dvs.record_path);
             GetVal(v, "config_params_path",  ch.dvs.config_params_path);
             GetVal(v, "export_config_path",  ch.dvs.export_config_path);
+            GetVal(v, "enable_transform",   ch.dvs.enable_transform);
+            GetVal(v, "calib_path",          ch.dvs.calib_path);
         }
 
         if (item.contains("encoder")) {
@@ -220,12 +235,14 @@ void ConfigLoader::ParseChannels(const json& j) {
             auto& v = item["network"];
             GetVal(v, "server_ip",   ch.network.server_ip);
             GetVal(v, "server_port", ch.network.server_port);
+            GetVal(v, "port_offset", ch.network.port_offset);
             GetVal(v, "transport",   ch.network.transport);
             GetVal(v, "backend",     ch.network.backend);
         }
 
         if (item.contains("reconnect")) {
             auto& v = item["reconnect"];
+            GetVal(v, "strategy",           ch.reconnect.strategy);
             GetVal(v, "select_timeout_ms",  ch.reconnect.select_timeout_ms);
             GetVal(v, "timeout_threshold",  ch.reconnect.timeout_threshold);
             GetVal(v, "no_event_threshold", ch.reconnect.no_event_threshold);
@@ -254,6 +271,101 @@ void ConfigLoader::ParseHeartbeat(const json& j) {
     GetVal(v, "interval_seconds",    config_.heartbeat.interval_seconds);
     GetVal(v, "port",                config_.heartbeat.port);
     GetVal(v, "device_id",          config_.heartbeat.device_id);
+}
+
+void ConfigLoader::ParseRemoteCommand(const json& j) {
+    if (!j.contains("remote_command")) return;
+    auto& v = j["remote_command"];
+    GetVal(v, "enabled", config_.remote_command.enabled);
+    GetVal(v, "port",    config_.remote_command.port);
+    GetVal(v, "token",   config_.remote_command.token);
+}
+
+void ConfigLoader::ParseDetection(const json& j) {
+    if (!j.contains("detection")) return;
+    auto& v = j["detection"];
+    GetVal(v, "enabled",               config_.detection.enabled);
+    GetVal(v, "mode",                  config_.detection.mode);
+    GetVal(v, "model_path",            config_.detection.model_path);
+    GetVal(v, "confidence_threshold",  config_.detection.confidence_threshold);
+    GetVal(v, "event_count_threshold", config_.detection.event_count_threshold);
+    GetVal(v, "target_persist_sec",    config_.detection.target_persist_sec);
+    GetVal(v, "no_target_persist_sec", config_.detection.no_target_persist_sec);
+}
+
+// 顶层 network 配置（用于多设备端口派生和字段继承）
+void ConfigLoader::ParseNetwork(const json& j) {
+    if (!j.contains("network")) return;
+    auto& v = j["network"];
+    GetVal(v, "server_ip",   config_.network.server_ip);
+    GetVal(v, "port_base",   config_.network.port_base);
+    GetVal(v, "port_stride", config_.network.port_stride);
+    GetVal(v, "transport",   config_.network.transport);
+    GetVal(v, "backend",     config_.network.backend);
+}
+
+// 从 device_id 提取数字索引
+//   "SN0001" → 1, "SN0002" → 2, "SN0010" → 10
+//   无效格式 → 0（视为未编号设备）
+static int ExtractDeviceIndex(const std::string& device_id) {
+    if (device_id.empty()) return 0;
+    // 从末尾提取连续数字
+    size_t i = device_id.size();
+    while (i > 0 && std::isdigit(static_cast<unsigned char>(device_id[i - 1]))) {
+        --i;
+    }
+    if (i >= device_id.size()) return 0;  // 无数字
+    try {
+        return std::stoi(device_id.substr(i));
+    } catch (...) {
+        return 0;
+    }
+}
+
+// 端口派生：channel.server_port==0 时从顶层 network + device_id 派生
+//   派生公式: port = port_base + port_stride × (device_index - 1) + port_offset
+//   示例(port_base=6000, stride=2):
+//     SN0001: DVS(offset=0)→6000, USB(offset=1)→6001
+//     SN0002: DVS→6002, USB→6003
+void ConfigLoader::DerivePorts() {
+    if (config_.network.port_base <= 0) return;  // 顶层未配置 port_base,不派生
+
+    int dev_idx = ExtractDeviceIndex(config_.heartbeat.device_id);
+    int base_offset = (dev_idx > 0) ? (dev_idx - 1) : 0;
+
+    for (auto& ch : config_.channels) {
+        // server_ip 继承
+        if (ch.network.server_ip.empty() || ch.network.server_ip == "192.168.1.100") {
+            if (!config_.network.server_ip.empty())
+                ch.network.server_ip = config_.network.server_ip;
+        }
+        // transport 继承
+        if (ch.network.transport == "tcp" && !config_.network.transport.empty()) {
+            ch.network.transport = config_.network.transport;
+        }
+        // backend 继承
+        if (ch.network.backend == "socket" && !config_.network.backend.empty()) {
+            ch.network.backend = config_.network.backend;
+        }
+        // server_port 派生（仅在未显式设置时）
+        if (ch.network.server_port == 0) {
+            ch.network.server_port = config_.network.port_base
+                                   + config_.network.port_stride * base_offset
+                                   + ch.network.port_offset;
+        }
+    }
+
+    std::fprintf(stderr, "[Config] device_id=%s (index=%d), port_base=%d, stride=%d → "
+                         "derived ports per channel:\n",
+                 config_.heartbeat.device_id.c_str(), dev_idx,
+                 config_.network.port_base, config_.network.port_stride);
+    for (const auto& ch : config_.channels) {
+        std::fprintf(stderr, "[Config]   [%s] server=%s:%d (offset=%d)\n",
+                     ch.name.c_str(),
+                     ch.network.server_ip.c_str(),
+                     ch.network.server_port,
+                     ch.network.port_offset);
+    }
 }
 
 PixelFmt ParseFormat(const std::string& fmt) {

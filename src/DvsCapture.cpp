@@ -6,15 +6,18 @@
  */
 #include "DvsCapture.h"
 #include "Logger.h"
+#include "WatchdogManager.h"
 
 #include <cstdio>
 #include <cstring>
 #include <chrono>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <dirent.h>
 #include <fstream>
 #include <unistd.h>
+#include <nlohmann/json.hpp>
 
 // ==================== NEON 加速开关 ====================
 // aarch64 默认开启 NEON 加速 DVS 渲染
@@ -517,6 +520,88 @@ void DvsCapture::SetConfig(const DvsConfig& cfg) {
     cfg_ = cfg;
 }
 
+// 加载标定 JSON（格式同 dvs_transform_cpp）
+// 字段: direction="dvs_to_ir", matrix=3x3, dvs_size=[w,h], ir_size=[w,h]
+bool DvsCapture::LoadTransform(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) {
+        LOG_ERROR("[{}] transform: cannot open calibration: {}", log_tag_, path);
+        return false;
+    }
+    nlohmann::json j;
+    try {
+        f >> j;
+    } catch (const std::exception& e) {
+        LOG_ERROR("[{}] transform: invalid JSON: {} ({})", log_tag_, path, e.what());
+        return false;
+    }
+    if (j.value("direction", std::string()) != "dvs_to_ir") {
+        LOG_ERROR("[{}] transform: direction must be dvs_to_ir", log_tag_);
+        return false;
+    }
+    auto& mat = j["matrix"];
+    if (!mat.is_array() || mat.size() != 3) {
+        LOG_ERROR("[{}] transform: matrix must be 3x3", log_tag_);
+        return false;
+    }
+    for (int r = 0; r < 3; ++r) {
+        auto& row = mat[r];
+        if (!row.is_array() || row.size() != 3) {
+            LOG_ERROR("[{}] transform: matrix must be 3x3", log_tag_);
+            return false;
+        }
+        for (int c = 0; c < 3; ++c)
+            transform_.m[r][c] = row[c].get<double>();
+    }
+    auto& dvs = j["dvs_size"];
+    auto& ir  = j["ir_size"];
+    if (!dvs.is_array() || dvs.size() != 2 || !ir.is_array() || ir.size() != 2) {
+        LOG_ERROR("[{}] transform: dvs_size/ir_size must be [w,h]", log_tag_);
+        return false;
+    }
+    transform_.dvs_w = dvs[0].get<int>();
+    transform_.dvs_h = dvs[1].get<int>();
+    transform_.out_w = ir[0].get<int>();
+    transform_.out_h = ir[1].get<int>();
+    if (transform_.dvs_w <= 0 || transform_.dvs_h <= 0 ||
+        transform_.out_w <= 0 || transform_.out_h <= 0) {
+        LOG_ERROR("[{}] transform: sizes must be positive", log_tag_);
+        return false;
+    }
+    LOG_INFO("[{}] transform loaded: {}x{} -> {}x{}, matrix=[{},{},{},{},{},{},{},{}]",
+             log_tag_, transform_.dvs_w, transform_.dvs_h, transform_.out_w, transform_.out_h,
+             transform_.m[0][0], transform_.m[0][1], transform_.m[0][2],
+             transform_.m[1][0], transform_.m[1][1], transform_.m[1][2],
+             transform_.m[2][0], transform_.m[2][1], transform_.m[2][2]);
+    return true;
+}
+
+// 对事件批次做正向坐标变换（原位压缩，valid<=i 安全）
+// 对每个事件 (x,y): w'=m20*x+m21*y+m22; nx=(m00*x+m01*y+m02)/w'; ny=(m10*x+m11*y+m12)/w'
+// 越界/退化(w'<=0)丢弃；返回压缩后有效事件数
+size_t DvsCapture::ApplyTransform(DvsEvent* events, size_t count) {
+    const auto& m = transform_.m;
+    const int ow = transform_.out_w, oh = transform_.out_h;
+    size_t valid = 0;
+    for (size_t i = 0; i < count; ++i) {
+        double x = events[i].x;
+        double y = events[i].y;
+        double w = m[2][0]*x + m[2][1]*y + m[2][2];
+        if (w <= 0.0) continue;  // 退化，丢弃
+        double nx = (m[0][0]*x + m[0][1]*y + m[0][2]) / w;
+        double ny = (m[1][0]*x + m[1][1]*y + m[1][2]) / w;
+        int ix = (int)std::lround(nx);
+        int iy = (int)std::lround(ny);
+        if (ix < 0 || ix >= ow || iy < 0 || iy >= oh) continue;  // 越界丢弃
+        events[valid].x = (uint16_t)ix;
+        events[valid].y = (uint16_t)iy;
+        events[valid].polarity = events[i].polarity;
+        events[valid].timestamp = events[i].timestamp;
+        ++valid;
+    }
+    return valid;
+}
+
 bool DvsCapture::Open() {
     if (!sdk_) {
         LOG_ERROR("DVS SDK not set, call SetSdk() first");
@@ -531,6 +616,22 @@ bool DvsCapture::Open() {
     }
     cfg_.width = sens_w;
     cfg_.height = sens_h;
+
+    // 1a. 矩阵变换（可选）：加载标定，输出尺寸切换为 IR
+    //     启用后画布/dma-buf/下游 RGA/Encoder 全部使用 IR 尺寸，保持零拷贝
+    if (cfg_.enable_transform) {
+        if (!LoadTransform(cfg_.calib_path)) return false;
+        if (transform_.dvs_w != sens_w || transform_.dvs_h != sens_h) {
+            LOG_ERROR("[{}] transform: calibration dvs_size {}x{} != sensor {}x{}",
+                     log_tag_, transform_.dvs_w, transform_.dvs_h, sens_w, sens_h);
+            return false;
+        }
+        transform_enabled_ = true;
+        sens_w = transform_.out_w;
+        sens_h = transform_.out_h;
+        cfg_.width = sens_w;
+        cfg_.height = sens_h;
+    }
 
     // 2. 设置输出帧信息
     info_.width = sens_w;
@@ -660,27 +761,90 @@ void DvsCapture::CaptureLoop() {
         while (std::chrono::steady_clock::now() < deadline && running_) {
             size_t n = sdk_->PollEvents(event_buf_.get(), cfg_.event_batch);
             if (n > 0) {
-                // 有事件：立即累积并继续轮询
-                renderer_->Accumulate(event_buf_.get(), n);
+                // 有事件：矩阵变换（可选）→ 累积
+                // frame_has_events/stat_events 基于原始事件数，
+                // 变换越界不影响 USB 断连判定与事件率统计
                 stat_events += n;
                 frame_has_events = true;
+                if (transform_enabled_) {
+                    n = ApplyTransform(event_buf_.get(), n);
+                }
+                if (n > 0) renderer_->Accumulate(event_buf_.get(), n);
             } else {
                 // 无事件：让出 CPU，等待新事件到来
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
         }
 
-        // USB 断连检测：连续无事件帧数超阈值，尝试 SDK 重连
+        // 拉取一次 SDK 统计，供 USB 断连判定与 frame.event_count 共用
+        // - events_count 单位为 events/sec，/1e6 → MEv/s
+        IDvsSdk::StatInfo sdk_stat;
+        bool has_stat = sdk_->GetStatistic(sdk_stat);
+        double event_rate_mev_s = has_stat ? sdk_stat.events_count / 1000000.0 : 0.0;
+
+        // USB 断连检测：
+        //   (a) 连续无事件帧数超阈值 → 视为断连（慢路径）
+        //   (c) SDK 统计值停滞：断连后 GetStatistic 返回陈旧缓存，计数不再增长；
+        //       停滞按"连续时长(秒)"判定，任何有事件的帧都会清零，保证停滞必须连续
+        // 注：(b) 事件率阈值路径已移除：断连时 SDK 返回陈旧高值会使其永远失效
+        bool stat_stalled = false;
+        if (has_stat) {
+            if (sdk_stat.events_count == last_events_count_ && sdk_stat.events_count > 0) {
+                // 统计值未变 → 累计停滞时长（按秒计，帧率变化不影响判定）
+                if (!stat_stall_active_) {
+                    stat_stall_active_ = true;
+                    stat_stall_begin_  = std::chrono::steady_clock::now();
+                }
+                stat_stall_s_ = std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - stat_stall_begin_).count();
+                stat_stalled = (stat_stall_s_ >= stat_stall_timeout_s_);
+            } else {
+                stat_stall_active_ = false;
+                stat_stall_s_      = 0.0;
+            }
+            last_events_count_ = sdk_stat.events_count;
+        } else {
+            // 统计不可用：停滞前提无法验证，复位计时避免以陈旧起点直接触发
+            stat_stall_active_ = false;
+            stat_stall_s_      = 0.0;
+        }
+
+        // USB 断连检测：核心信号是 frame_has_events=false（PollEvents 返回0事件）
+        //   (a) 连续无事件帧数超阈值 → 断连（慢路径）
+        //   (c) 统计值停滞超过 stat_stall_timeout_s_（默认 2s）+ 无事件 → 快速触发
+        // 不用 low_event_rate 触发：断连时 SDK 返回陈旧高值（如 6.35M）它永远 false；
+        // 而正常低活动稳定场景事件率偏低会被误触。断连只信赖 frame_has_events + 统计停滞
         if (!frame_has_events) {
-            if (++no_event_frames_ >= no_event_threshold_) {
-                LOG_ERROR("[{}] no events for {} frames (USB may be disconnected), attempting SDK reconnect",
-                         log_tag_, no_event_frames_);
+            bool trigger = false;
+            // (c) 统计停滞确证断连：跳过阈值等待，立即触发
+            if (stat_stalled) {
+                LOG_ERROR("[{}] SDK statistic stalled at {:.3f} MEv/s for {:.1f}s "
+                         "(stale cache after USB disconnect), fast-triggering recovery",
+                         log_tag_, event_rate_mev_s, stat_stall_s_);
+                trigger = true;
+            } else if (++no_event_frames_ >= no_event_threshold_) {
+                // (a) 连续无事件帧数超阈值
+                LOG_ERROR("[{}] no events for {} frames (USB may be disconnected, "
+                         "rate={:.3f} MEv/s), triggering recovery",
+                         log_tag_, no_event_frames_, event_rate_mev_s);
+                trigger = true;
+            }
+            if (trigger) {
                 no_event_frames_ = 0;
+                stat_stall_active_ = false;
+                stat_stall_s_      = 0.0;
+                if (strategy_ == Strategy::kReboot) {
+                    LOG_ERROR("[{}] DVS disconnect detected, strategy=reboot, rebooting system", log_tag_);
+                    WatchdogManager::HardRebootNow();  // 不返回
+                }
                 if (!ReconnectSdk()) break;
                 continue;
             }
         } else {
             no_event_frames_ = 0;
+            // 有事件 → 停滞必须连续：计时从零重新开始
+            stat_stall_active_ = false;
+            stat_stall_s_      = 0.0;
         }
         auto t1 = std::chrono::steady_clock::now();
         next_frame += frame_dur;
@@ -708,13 +872,27 @@ void DvsCapture::CaptureLoop() {
         frame.info = info_;
         frame.buf = dma_buf;
         frame.pts = NowUs();
-        if (!out_queue_->Push(std::move(frame), 1000)) {
-            // Push 返回 false 有两种情况：
-            //   1) 队列满（超时）：丢帧继续，buffer 由 shared_ptr 析构自动归还
-            //   2) 队列已停止（下游关闭）：应立即退出采集线程，避免停止后空转
-            if (out_queue_->IsStopped()) {
-                LOG_INFO("[{}] downstream queue stopped, exiting capture loop", log_tag_);
-                break;
+        // 携带 SDK 统计的事件率(events/sec),供 event_count 检测模式使用
+        // 复用前面已拉取的 sdk_stat，避免重复调用
+        if (has_stat) {
+            frame.event_count = (uint32_t)sdk_stat.events_count;
+        }
+
+        // 4a. 始终喂检测队列(非阻塞,满则丢;shared_ptr 共享 buf 生命周期)
+        if (det_queue_) {
+            det_queue_->Push(Frame(frame), 0);  // 0ms 超时=非阻塞
+        }
+
+        // 4b. 推流门控:开→Push 到 cap_queue(推流);关→跳过(下游 idle)
+        if (!stream_gate_ || stream_gate_->load(std::memory_order_acquire)) {
+            if (!out_queue_->Push(std::move(frame), 1000)) {
+                // Push 返回 false 有两种情况：
+                //   1) 队列满（超时）：丢帧继续，buffer 由 shared_ptr 析构自动归还
+                //   2) 队列已停止（下游关闭）：应立即退出采集线程
+                if (out_queue_->IsStopped()) {
+                    LOG_INFO("[{}] downstream queue stopped, exiting capture loop", log_tag_);
+                    break;
+                }
             }
         }
         stat_frames++;
@@ -726,9 +904,9 @@ void DvsCapture::CaptureLoop() {
         t_sync   += std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3).count() +
                     std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
 
-        // 6. 每秒输出统计
+        // 6. 每3秒输出统计
         auto now = std::chrono::steady_clock::now();
-        if (now - last_stat >= std::chrono::seconds(1)) {
+        if (now - last_stat >= std::chrono::seconds(3)) {
             // SDK 原生统计（带宽、事件率）
             IDvsSdk::StatInfo sdk_stat;
             bool has_stat = sdk_->GetStatistic(sdk_stat);
@@ -738,14 +916,26 @@ void DvsCapture::CaptureLoop() {
             sdk_->GetDroppedCount(dropped);
 
             if (has_stat) {
+                double bw_mbs = sdk_stat.bandwidth_byte / 1048576.0;
                 LOG_INFO("[{}] DVS stats: {:.2f} MEv/s, {} fps, bw={:.2f} MB/s | "
                          "dropped={} | poll={}ms render={}ms sync={}ms",
                          log_tag_,
                          sdk_stat.events_count / 1000000.0, stat_frames,
-                         sdk_stat.bandwidth_byte / 1048576.0,
+                         bw_mbs,
                          dropped,
                          t_poll / 1000.0, t_render / 1000.0,
                          t_sync / 1000.0);
+                // 带宽过低检测: < 0.05 MB/s 持续 15s(5次×3s) 视为连接异常
+                // 仅 strategy="reboot" 时生效;单次低带宽可能是静止场景,持续15s才确证异常
+                if (strategy_ == Strategy::kReboot && bw_mbs < 0.05) {
+                    if (++low_bw_count_ >= 5) {
+                        LOG_ERROR("[{}] bandwidth too low: {:.2f} MB/s (< 0.05) for {}s, rebooting system",
+                                 log_tag_, bw_mbs, low_bw_count_ * 3);
+                        WatchdogManager::HardRebootNow();
+                    }
+                } else {
+                    low_bw_count_ = 0;
+                }
             } else {
                 LOG_INFO("[{}] DVS stats: {} events/s, {} fps | "
                          "dropped={} | poll={}ms render={}ms sync={}ms",
@@ -767,12 +957,14 @@ void DvsCapture::CaptureLoop() {
 bool DvsCapture::ReconnectSdk() {
     LOG_WARN("[{}] DVS SDK reconnect attempt {}/{}", log_tag_, reconnect_count_ + 1, max_reconnect_);
 
-    // === 关键改进：先尝试 USB 软件重置（接近物理拔插效果）===
-    // DVS 相机无标准 V4L2 设备节点，通过 SDK 暴露的 serial 反查 USB sysfs 路径
-    ResetUsbDevice();
-
-    // 关闭旧 SDK 连接
+    // === 关键：先关闭 SDK，停止 async 后台轮询线程并释放 libusb 句柄 ===
+    // 必须在 USB 软件重置之前完成：否则 authorized 0→1 会从底层重置设备，
+    // 使 SDK 后台线程持有的 libusb 句柄失效，提交 URB 到未 claim 的接口 → 进程崩溃
     sdk_->Close();
+
+    // === USB 软件重置（接近物理拔插效果，此时 SDK 已不持有句柄）===
+    // DVS 相机无标准 V4L2 设备节点，通过配置的 VID/PID 反查 USB sysfs 路径
+    ResetUsbDevice();
 
     // 等待 USB 重新枚举（递增延迟：base + 已重试次数）
     int delay_s = reconnect_delay_s_ + reconnect_count_;

@@ -294,9 +294,9 @@ void MPPEncoder::EncodeLoop() {
         stat_encode_us_ += std::chrono::duration_cast<std::chrono::microseconds>(enc_t1 - enc_t0).count();
         stat_frames_++;
 
-        // 每秒输出耗时统计
+        // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
-        if (now - stat_last_ >= std::chrono::seconds(1)) {
+        if (now - stat_last_ >= std::chrono::seconds(3)) {
             LOG_INFO("[{}] MPP stats: {} fps, encode={}ms (avg={}us/frame)",
                      log_tag_, stat_frames_,
                      stat_encode_us_ / 1000.0,

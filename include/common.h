@@ -54,6 +54,7 @@ struct Frame {
     std::shared_ptr<DmaBuffer> buf;     // dma-buf（shared_ptr 自动管理生命周期）
     uint64_t            pts = 0;        // 时间戳（微秒）
     bool                eos = false;    // 结束标志
+    uint32_t            event_count = 0; // DVS SDK 事件率(events/sec)（仅 DVS 通道有值，用于 event_count 检测模式）
 
     Frame() = default;
     Frame(const FrameInfo& i, std::shared_ptr<DmaBuffer> b, uint64_t t)

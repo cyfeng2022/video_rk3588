@@ -296,9 +296,9 @@ void RGAConverter::ConvertLoop() {
         out_frame.pts = in_frame.pts;
         out_queue_->Push(std::move(out_frame), 1000);
 
-        // 每秒输出耗时统计
+        // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
-        if (now - stat_last_ >= std::chrono::seconds(1)) {
+        if (now - stat_last_ >= std::chrono::seconds(3)) {
             LOG_INFO("[{}] RGA stats: {} fps, convert={}ms (avg={}us/frame){}",
                      log_tag_, stat_frames,
                      stat_convert_us / 1000.0,

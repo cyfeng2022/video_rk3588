@@ -91,6 +91,11 @@ public:
     bool IsRunning() const { return running_; }
     void ForceKeyFrame() { encoder_.ForceKeyFrame(); }
 
+    // 暂停采集线程(不推 EOS,下游保持 idle 等待)
+    // 用于检测门控:无目标时 V4L2 暂停采集,设备 fd 保持 open,下游 ~0 CPU
+    // 恢复时调用 StartSources() 即可(已 Prepare 的通道)
+    bool PauseSources();
+
 private:
     PipelineConfig  cfg_;
     std::atomic<bool> running_{false};

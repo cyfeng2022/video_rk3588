@@ -27,6 +27,12 @@ if(NOT RKMPP_LIB)
     message(FATAL_ERROR "librockchip_mpp not found")
 endif()
 
+# 查找 RKNN 库（librknnrt）- RK3588 NPU 推理运行时
+find_library(RKNN_LIB NAMES rknnrt REQUIRED)
+if(NOT RKNN_LIB)
+    message(FATAL_ERROR "librknnrt not found (required for detection)")
+endif()
+
 # DvsenseDriver SDK（可选）
 # 如果安装在自定义路径，可通过 -DDVSENSE_ROOT=/path/to/sdk 指定
 if(NOT DVSENSE_ROOT)
@@ -69,6 +75,8 @@ set(SOURCES
     src/SourceFactory.cpp
     src/Application.cpp
     src/WatchdogManager.cpp
+    src/RknnDetector.cpp
+    src/DetectorScheduler.cpp
     src/main.cpp
 )
 
@@ -109,6 +117,7 @@ add_executable(video_pipeline ${SOURCES})
 target_link_libraries(video_pipeline
     ${RKRGA_LIB}
     ${RKMPP_LIB}
+    ${RKNN_LIB}
     pthread
     rt
 )

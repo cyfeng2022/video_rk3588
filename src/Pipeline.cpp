@@ -148,6 +148,17 @@ bool Pipeline::StartSources() {
     return true;
 }
 
+bool Pipeline::PauseSources() {
+    if (!running_.exchange(false)) return false;
+    IVideoSource* src = source_ptr_;
+    if (src) src->Stop();
+    // 不推 EOS、不停下游：converter/encoder/sender 线程阻塞于空队列 Pop(~0 CPU)
+    // 设备 fd 保持 open(VideoCapture::Stop 仅 STREAMOFF+join,不关 fd)
+    // 恢复时调用 StartSources() 即可
+    LOG_INFO("Pipeline sources paused [{}] (downstream idle)", cfg_.name);
+    return true;
+}
+
 bool Pipeline::Start(const PipelineConfig& cfg) {
     if (!Prepare(cfg)) return false;
     return StartSources();

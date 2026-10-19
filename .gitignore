@@ -1,0 +1,12 @@
+# 构建产物
+build/
+__pycache__/
+*.pyc
+
+# 日志
+*.log
+logs/
+
+# 临时文件
+*.swp
+.DS_Store

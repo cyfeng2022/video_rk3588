@@ -189,9 +189,9 @@ void GstSender::PushLoop() {
         stat_pkts++;
         stat_bytes += pkt.size;
 
-        // 每秒输出吞吐统计
+        // 每3秒输出吞吐统计
         auto now = std::chrono::steady_clock::now();
-        if (now - stat_last >= std::chrono::seconds(1)) {
+        if (now - stat_last >= std::chrono::seconds(3)) {
             LOG_INFO("[{}] GST stats: {} pkts, {} KB/s -> {}:{}",
                      log_tag_, stat_pkts, stat_bytes / 1024.0,
                      server_ip_, server_port_);

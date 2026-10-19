@@ -10,6 +10,7 @@
 #include <sys/reboot.h>
 #include <cstring>
 #include <cerrno>
+#include <cstdio>
 #include <vector>
 
 WatchdogManager::WatchdogManager() {}
@@ -142,10 +143,25 @@ void WatchdogManager::MonitorLoop() {
                       "triggering system reboot!",
                       stream_name, cfg_.soft_reboot_limit, cfg_.soft_reboot_limit);
 
-            Logger::shutdown();
-            ::sync();
-            ::reboot(LINUX_REBOOT_CMD_RESTART);
-            _exit(1);
+            HardRebootNow();
         }
     }
+}
+
+void WatchdogManager::HardRebootNow() {
+    Logger::shutdown();              // 先落盘: reboot 成功后不再有机会写日志
+    ::sync();
+    ::reboot(LINUX_REBOOT_CMD_RESTART);
+    // 仅 reboot() 失败能走到这里(最常见: 非 root 运行, errno=EPERM)。
+    // Logger 已关闭, 直接写 stderr 并追加到日志文件, 避免静默退出。
+    int e = errno;
+    fprintf(stderr, "[FATAL] reboot() failed: %s (errno=%d, need root/CAP_SYS_BOOT)\n",
+            strerror(e), e);
+    int fd = ::open("./logs/video_streamer.log", O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (fd >= 0) {
+        dprintf(fd, "[FATAL] reboot() failed: %s (errno=%d, need root/CAP_SYS_BOOT)\n",
+                strerror(e), e);
+        ::close(fd);
+    }
+    _exit(1);
 }

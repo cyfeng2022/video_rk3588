@@ -13,6 +13,8 @@
 #include <string>
 #include <functional>
 #include <algorithm>
+#include <unistd.h>
+#include <sys/mman.h>
 
 class VideoCapture : public IVideoSource {
 public:
@@ -26,12 +28,15 @@ public:
                    PixelFmt fmt, int fps = 30);
 
     // 配置重连/超时参数（Open 前调用，可选；缺省用内置默认值）
+    //   strategy           : "sdk"(SDK 级重连) 或 "reboot"(检测到断连直接系统重启)
     //   select_timeout_ms : V4L2 select 超时(ms)，缩短可加速线程退出
     //   timeout_threshold  : 连续超时几次触发重连
-    //   max_reconnect      : 最大重连次数（超过则退出线程，由 watchdog 处理）
-    //   reconnect_delay_s  : 重连基础延迟(s)，实际 = base + 已重试次数
-    void SetReconnectParams(int select_timeout_ms, int timeout_threshold,
-                            int max_reconnect, int reconnect_delay_s) {
+    //   max_reconnect      : 最大重连次数（strategy="reboot" 时不生效）
+    //   reconnect_delay_s  : 重连基础延迟(s)（strategy="reboot" 时不生效）
+    void SetReconnectParams(const std::string& strategy, int select_timeout_ms,
+                            int timeout_threshold, int max_reconnect,
+                            int reconnect_delay_s) {
+        strategy_          = (strategy == "reboot") ? Strategy::kReboot : Strategy::kSdk;
         select_timeout_ms_ = std::max(50, select_timeout_ms);
         timeout_threshold_ = std::max(1, timeout_threshold);
         max_reconnect_     = std::max(0, max_reconnect);
@@ -93,6 +98,10 @@ private:
     std::string         device_;
     int                 fps_        = 30;
     FrameInfo           info_;              // 实际帧信息
+
+    // 重连策略
+    enum class Strategy { kSdk, kReboot };
+    Strategy strategy_               = Strategy::kSdk;
 
     // 重连状态
     int     timeout_count_     = 0;         // 连续 select 超时计数
@@ -161,6 +170,17 @@ private:
     uint64_t                stat_frames_ = 0;
     std::chrono::steady_clock::time_point stat_last_;
     std::string             log_tag_ = "V4L2";
+
+    // 帧诊断（移植自 v4l_capture.cpp）
+    //   sequence 检查：V4L2 每帧 sequence += 1，不连续说明内核丢帧（USB 带宽不足/sensor 丢行）
+    uint32_t                last_sequence_    = 0;
+    bool                    has_last_seq_      = false;
+    //   bytesused 检查：小于预期说明 USB 传输不完整，会产生亮条/撕裂
+    size_t                  expected_bytesused_ = 0;
+    //   诊断计数（每秒统计用）
+    uint64_t                stat_dropped_      = 0;  // 内核丢帧累计
+    uint64_t                stat_incomplete_   = 0;  // 不完整帧累计
+    uint64_t                stat_error_flag_   = 0;  // V4L2_BUF_FLAG_ERROR 帧累计
 
     std::function<void()>   watchdog_feed_;
 };
