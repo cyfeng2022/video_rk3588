@@ -1,3 +1,0 @@
-/home/firefly/dvsense/video_pipeline/build_no_neon/CMakeFiles/video_pipeline.dir
-/home/firefly/dvsense/video_pipeline/build_no_neon/CMakeFiles/edit_cache.dir
-/home/firefly/dvsense/video_pipeline/build_no_neon/CMakeFiles/rebuild_cache.dir
