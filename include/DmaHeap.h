@@ -15,6 +15,11 @@
 
 #include <cstddef>
 
+// 按 cma → linux,cma → system 顺序自动选择 dma-heap 分配 dma-buf。
+// 优先 CMA（物理连续，RGA/MPP 最佳）；CMA 不存在或分配失败时回退 system heap。
+// 返回 fd（-1 表示全部失败）。首次选择及运行中切换堆会打日志。
+int AllocDmaBufAuto(size_t size);
+
 class DmaHeap {
 public:
     DmaHeap() = default;

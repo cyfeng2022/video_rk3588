@@ -151,7 +151,8 @@ bool VideoCapture::SetFormat() {
     }
     // ver_stride：NV12 等格式需 16/32 对齐，用驱动 height 对齐到 16（MPP 要求）
     // 水平已由 bytesperline 保证，垂直对齐主要影响 MPP 的 plane 分配
-    info_.stride_h = AlignUp(info_.height, 16);
+    // info_.stride_h = AlignUp(info_.height, 16);
+    info_.stride_h = info_.height;
     // 预期每帧字节数（诊断用）：驱动实际 bytesperline × height
     // 用于 DQBUF 后检查 bytesused 完整性，USB 传输不完整会产生亮条/撕裂
     expected_bytesused_ = (size_t)bpl * info_.height;
@@ -414,37 +415,87 @@ void VideoCapture::CaptureLoop() {
         frame.buf = std::move(dma_buf);
         frame.pts = NowUs();
 
-        // 推送到下游队列（短超时：队列满时快速丢帧，保证实时性）
-        if (!out_queue_->Push(std::move(frame), 100)) {
-            // Push 返回 false 有两种情况：
-            //   1) 队列满（超时）：丢帧继续，buffer 由 shared_ptr 析构自动归还
-            //   2) 队列已停止（下游关闭）：应立即退出采集线程，避免停止后空转
-            if (out_queue_->IsStopped()) {
-                LOG_INFO("[{}] downstream queue stopped, exiting capture loop", log_tag_);
-                break;
+        // ── 源帧率测量 + 输出帧率限制 ──
+        // 相机固定 50fps 且 VIDIOC_S_PARM 无效时：按实测源帧率判断是否需要抽帧下送。
+        // 配置目标帧率与源帧率一致（如都 50fps）时完全不启用，保持每帧下发。
+        auto pace_now = std::chrono::steady_clock::now();
+        if (fps_win_ts_.time_since_epoch().count() == 0) {
+            fps_win_ts_ = pace_now;
+        }
+        fps_win_count_++;
+        if (pace_now - fps_win_ts_ >= std::chrono::seconds(1)) {
+            src_fps_measured_ = static_cast<int>(fps_win_count_);
+            fps_win_count_ = 0;
+            fps_win_ts_ = pace_now;
+            // 源帧率明显高于目标(>10%)才启用抽帧，避免测量抖动误判
+            bool on = (fps_ > 0 && src_fps_measured_ > fps_ * 1.1);
+            if (on != fps_limit_on_) {
+                fps_limit_on_ = on;
+                fps_accum_ = 0.0;
+                fps_pace_ts_ = pace_now;
+                LOG_INFO("[{}] source {}fps -> target {}fps, frame rate limit {}",
+                         log_tag_, src_fps_measured_, fps_,
+                         on ? "enabled" : "disabled");
+            }
+        }
+
+        bool publish = true;
+        if (fps_limit_on_ && fps_ > 0) {
+            double dt = std::chrono::duration<double>(pace_now - fps_pace_ts_).count();
+            fps_pace_ts_ = pace_now;
+            if (dt > 0.5) dt = 1.0 / fps_;   // 长时间停顿后不做补偿
+            fps_accum_ += dt * fps_;
+            if (fps_accum_ >= 1.0) {
+                fps_accum_ -= 1.0;
+            } else {
+                publish = false;             // 丢弃该帧：buffer 由 shared_ptr 析构自动归还
+            }
+            if (fps_accum_ > 2.0) fps_accum_ = 2.0;  // 防止卡顿后突发补帧
+        }
+
+        // 门控检查：关闭时跳过 Push，但仍喂狗（相机仍在正常采集）
+        // 与 DvsCapture 同架构：相机始终 DQBUF→QBUF 保持活跃，
+        // 只有推送到下游队列被门控拦截，避免 USB 空闲后 autosuspend
+        if (publish && (!stream_gate_ || stream_gate_->load(std::memory_order_acquire))) {
+            // 推送到下游队列（短超时：队列满时快速丢帧，保证实时性）
+            if (!out_queue_->Push(std::move(frame), 100)) {
+                // Push 返回 false 有两种情况：
+                //   1) 队列满（超时）：丢帧继续，buffer 由 shared_ptr 析构自动归还
+                //   2) 队列已停止（下游关闭）：应立即退出采集线程，避免停止后空转
+                if (out_queue_->IsStopped()) {
+                    LOG_INFO("[{}] downstream queue stopped, exiting capture loop", log_tag_);
+                    break;
+                }
             }
         }
         stat_frames_++;
+        if (publish) stat_pub_++;
         if (watchdog_feed_) watchdog_feed_();
 
         // 每3秒输出耗时统计 + 诊断摘要
         auto now = std::chrono::steady_clock::now();
         if (now - stat_last_ >= std::chrono::seconds(3)) {
             uint64_t total_fail = GetTotalQbufFailCount();
+            // 按真实耗时换算帧率（in=采集帧率，out=实际下发帧率）
+            double elapsed_s = std::chrono::duration<double>(now - stat_last_).count();
+            if (elapsed_s <= 0.0) elapsed_s = 3.0;
+            double in_fps  = stat_frames_ / elapsed_s;
+            double out_fps = stat_pub_ / elapsed_s;
             // 正常路径无异常时用 INFO；有任一诊断计数 > 0 时升级为 WARN
             bool has_diag = (stat_dropped_ > 0 || stat_incomplete_ > 0 ||
                              stat_error_flag_ > 0 || total_fail > 0);
             if (has_diag) {
-                LOG_WARN("[{}] V4L2 stats: {} fps, dqbuf={}ms, drops={}, incomplete={}, err_flag={}, qbuf_fail={}",
-                         log_tag_, stat_frames_,
+                LOG_WARN("[{}] V4L2 stats: {:.1f} in / {:.1f} out fps, dqbuf={}ms, drops={}, incomplete={}, err_flag={}, qbuf_fail={}",
+                         log_tag_, in_fps, out_fps,
                          stat_dqbuf_us_ / 1000.0,
                          stat_dropped_, stat_incomplete_, stat_error_flag_, total_fail);
             } else {
-                LOG_INFO("[{}] V4L2 stats: {} fps, dqbuf={}ms",
-                         log_tag_, stat_frames_,
+                LOG_INFO("[{}] V4L2 stats: {:.1f} in / {:.1f} out fps, dqbuf={}ms",
+                         log_tag_, in_fps, out_fps,
                          stat_dqbuf_us_ / 1000.0);
             }
             stat_frames_ = 0;
+            stat_pub_ = 0;
             stat_dqbuf_us_ = 0;
             stat_dropped_ = 0;
             stat_incomplete_ = 0;

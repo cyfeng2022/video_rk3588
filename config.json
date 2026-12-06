@@ -1,6 +1,6 @@
 {
     "log": {
-        "enable_console": true,
+        "enable_console": false,
         "enable_file": true,
         "file_path": "./logs/video_streamer.log",
         "max_file_size_mb": 50,
@@ -15,25 +15,33 @@
     },
     "heartbeat": {
         "interval_seconds": 60,
-        "port": 5000,
-        "device_id": "SN0001"
+        "port": 5002,
+        "device_id": "SN00002"
     },
     "remote_command": {
         "enabled": true,
         "port": 9091,
         "token": ""
     },
+    "maintenance_reboot": {
+        "enabled": true,
+        "cma_threshold_mb": 5,
+        "cma_persist_sec": 60,
+        "window_start_hour": 2,
+        "window_end_hour": 3
+    },
     "detection": {
         "enabled": false,
         "mode": "event_count",
         "model_path": "./yolov5s.rknn",
         "confidence_threshold": 0.5,
-        "event_count_threshold": 300000,
+        "event_count_threshold": 900000,
         "target_persist_sec": 1,
-        "no_target_persist_sec": 30
+        "no_target_persist_sec": 10
     },
     "network": {
         "server_ip": "10.88.103.162",
+        "server_ip2": "",
         "port_base": 6000,
         "port_stride": 2,
         "transport": "udp",
@@ -42,15 +50,15 @@
     "channels": [
         {
             "name": "dvs_camera",
-            "enabled": false,
+            "enabled": true,
             "type": "dvs",
             "dvs": {
                 "mock": false,
                 "mock_events_per_sec": 9000000,
                 "mode": "async",
                 "serial": "",
-                "vid": "",
-                "pid": "",
+                "vid": "04b5",
+                "pid": "0001",
                 "event_rate_threshold": 0.05,
                 "sync_batch_time_us": 1000,
                 "width": 1280,
@@ -62,28 +70,30 @@
                 "max_buffer_events": "4M",
                 "render_mode": "red_green",
                 "render_brightness": 20,
-                "record_enabled": false,
-                "record_path": "./dvs_recording",
                 "enable_transform": false,
-                "calib_path": "./dvs_to_ir_calibration.json"
+                "calib_path": "./dvs_to_ir_calibration.json",
+                "snapshot_enabled": false,
+                "snapshot_path": "./dvs_snapshots_01",
+                "snapshot_quality": 90
             },
             "encoder": {
-                "bitrate": 4000000,
+                "bitrate": 15000000,
                 "gop": 30,
-                "rc_mode": "cbr",
-                "profile": "high",
+                "rc_mode": "avbr",
+                "profile": "main",
                 "level": 4.0,
-                "qp_init": 26,
-                "low_latency": true
+                "qp_init": 18,
+                "low_latency": true,
+                "trans8x8_enable": false
             },
             "network": {
                 "port_offset": 0
             },
             "reconnect": {
                 "strategy": "reboot",
-                "no_event_threshold": 50,
-                "max_reconnect": 3,
-                "reconnect_delay_s": 2
+                "no_event_threshold": 300,
+                "max_reconnect": 5,
+                "reconnect_delay_s": 5
             }
         },
         {
@@ -91,15 +101,15 @@
             "enabled": true,
             "type": "v4l2",
             "v4l2": {
-                "device": "/dev/v4l/by-id/usb-VOT-VOT_UVC_202505161451-video-index0",
+                "device": "/dev/v4l/by-id/usb-VOT_VOT_UVC_202505161451-video-index0",
                 "width": 640,
                 "height": 512,
-                "fps": 50,
+                "fps": 30,
                 "format": "yuyv"
             },
             "encoder": {
                 "bitrate": 4000000,
-                "gop": 50,
+                "gop": 30,
                 "rc_mode": "cbr",
                 "profile": "high",
                 "level": 3.0,

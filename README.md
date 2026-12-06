@@ -634,6 +634,7 @@ cmake .. -DDVSENSE_ROOT=/path/to/dvsense_install
 | | qp_init | 26 | 初始 QP (10-51) |
 | | low_latency | true | 低延迟模式（无 B 帧） |
 | **network** | server_ip | 192.168.1.100 | 服务器地址 |
+| | server_ip2 | （空） | 第二服务器地址（可选；空=只推一路，端口同 server_port） |
 | | server_port | 8080 | 服务器端口 |
 
 > 命令行 `-s ip:port` 可覆盖所有通道的服务器地址，其余参数通过 config.json 配置。

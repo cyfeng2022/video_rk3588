@@ -86,7 +86,7 @@ bool MPPEncoder::ConfigureEncoder() {
     mpp_enc_cfg_set_s32(enc_cfg_, "prep:format", (RK_S32)MPP_FMT_YUV420SP);
 
     // === rc: 码率控制配置 ===
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:mode", cfg_.rc_mode);  // 0=CBR, 1=VBR
+    mpp_enc_cfg_set_s32(enc_cfg_, "rc:mode", cfg_.rc_mode);  // 0=VBR, 1=CBR, 2=FIXQP
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:fps_in_flex", 0);
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:fps_in_num", cfg_.fps);
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:fps_in_denorm", 1);
@@ -96,16 +96,43 @@ bool MPPEncoder::ConfigureEncoder() {
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:gop", cfg_.gop);
 
     // 码率
+    // cbr 模式下 max/min 只需贴近 target（MPP 官方示例用 ±6%），
+    // 给 1.5 倍浮动区间会让恒定码率形同虚设。
+    // fixqp 模式官方完全不设 bps 上下限（码率只由 QP 和画面内容决定）。
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_target", cfg_.bitrate);
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_max", cfg_.bitrate * 3 / 2);
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_min", cfg_.bitrate / 2);
+    if (cfg_.rc_mode == 1) {          // CBR：窄边界
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_max", cfg_.bitrate * 17 / 16);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_min", cfg_.bitrate * 15 / 16);
+    } else if (cfg_.rc_mode == 0) {   // VBR：允许大幅浮动
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_max", cfg_.bitrate * 3 / 2);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_min", cfg_.bitrate / 2);
+    } else if (cfg_.rc_mode == 3) {   // AVBR：按帧内运动量自适应，给足上下空间
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_max", cfg_.bitrate * 2);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:bps_min", cfg_.bitrate / 3);
+    }
 
-    // QP 范围
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_init", cfg_.qp_init);
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_min", 10);
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_max", 51);
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_min_i", 10);
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_max_i", 51);
+    if (cfg_.rc_mode == 2) {
+        // FIXQP：全程固定 QP，码率完全跟随画面内容变化。
+        // 适用于 DVS 这类事件量脉冲式变化的源：静场景自然省码率，动场景不糊。
+        // 官方要求 qp/qp_i/fqp 全部锁到同一个值，否则 MPP 仍会按范围自适应。
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_init",  cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_min",   cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_max",   cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_min_i", cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_max_i", cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_ip",    0);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:fqp_min_i", cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:fqp_max_i", cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:fqp_min_p", cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:fqp_max_p", cfg_.qp_init);
+    } else {
+        // QP 范围
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_init", cfg_.qp_init);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_min", 10);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_max", 51);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_min_i", 10);
+        mpp_enc_cfg_set_s32(enc_cfg_, "rc:qp_max_i", 51);
+    }
 
     // === codec: H.264 编解码器配置 ===
     mpp_enc_cfg_set_s32(enc_cfg_, "codec:type", MPP_VIDEO_CodingAVC);
@@ -113,7 +140,8 @@ bool MPPEncoder::ConfigureEncoder() {
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:level", cfg_.level);
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:cabac_en", 1);
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:cabac_idc", 0);
-    mpp_enc_cfg_set_s32(enc_cfg_, "h264:trans8x8", 1);
+    // transform8x8 仅 High profile(100) 支持；Main(77)/Baseline(66) 下设置会被 MPP 判为非法并强制改回 0
+    mpp_enc_cfg_set_s32(enc_cfg_, "h264:trans8x8", (cfg_.profile >= 100) ? 1 : 0);
 
     if (cfg_.low_latency) {
         // 低延迟：无 B 帧，仅 I/P
@@ -131,29 +159,7 @@ bool MPPEncoder::ConfigureEncoder() {
     MppEncHeaderMode header_mode = MPP_ENC_HEADER_MODE_EACH_IDR;
     mpi_->control(ctx_, MPP_ENC_SET_HEADER_MODE, &header_mode);
 
-    // 获取 SPS/PPS（用于初始化时发送给客户端）
-    GetSpsPps();
     return true;
-}
-
-void MPPEncoder::GetSpsPps() {
-    // 通过 header mode ONLY_SEQ 获取一次 SPS/PPS
-    MppPacket packet = nullptr;
-    MPP_RET ret = mpi_->control(ctx_, MPP_ENC_GET_HDR_SYNC, &packet);
-    if (ret != MPP_OK || packet == nullptr) {
-        LOG_WARN("MPP_ENC_GET_HDR_SYNC failed, fallback to each-idr");
-        return;
-    }
-    void*   ptr  = mpp_packet_get_pos(packet);
-    size_t  len  = mpp_packet_get_length(packet);
-    if (ptr && len > 0) {
-        sps_pps_ = std::shared_ptr<uint8_t>(
-            (uint8_t*)std::malloc(len),
-            [](uint8_t* p) { std::free(p); });
-        std::memcpy(sps_pps_.get(), ptr, len);
-        sps_pps_size_ = len;
-    }
-    mpp_packet_deinit(&packet);
 }
 
 void MPPEncoder::ForceKeyFrame() {
@@ -281,7 +287,21 @@ void MPPEncoder::EncodeLoop() {
                 pkt.size = data_len;
                 pkt.pts  = frame.pts;
                 pkt.keyframe = IsIdrFrame((const uint8_t*)data_ptr, data_len);
-                out_queue_->Push(std::move(pkt), 1000);
+
+                // 编码输出不允许丢包：任意丢弃 P 帧会破坏整个 GOP 的参考链，
+                // 接收端花屏直到下一个 IDR。队列满时背压等待，由上游
+                // RGA/采集端丢未编码原始帧（不破坏码流合法性）。
+                // Push 超时返回 false 时 pkt 未被移动，可安全重试；
+                // running_/IsStopped 保证 Stop() 能打断等待（<=200ms）。
+                int wait_ms = 0;
+                while (running_ && !out_queue_->IsStopped() &&
+                       !out_queue_->Push(std::move(pkt), 200)) {
+                    wait_ms += 200;
+                    if (wait_ms % 5000 == 0) {
+                        LOG_WARN("[{}] encoder output queue full for {}ms, backpressure",
+                                 log_tag_, wait_ms);
+                    }
+                }
             }
             mpp_packet_deinit(&packet);
             packet = nullptr;
@@ -297,8 +317,10 @@ void MPPEncoder::EncodeLoop() {
         // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
         if (now - stat_last_ >= std::chrono::seconds(3)) {
-            LOG_INFO("[{}] MPP stats: {} fps, encode={}ms (avg={}us/frame)",
-                     log_tag_, stat_frames_,
+            double elapsed_s = std::chrono::duration<double>(now - stat_last_).count();
+            if (elapsed_s <= 0.0) elapsed_s = 3.0;
+            LOG_INFO("[{}] MPP stats: {:.1f} fps, encode={}ms (avg={}us/frame)",
+                     log_tag_, stat_frames_ / elapsed_s,
                      stat_encode_us_ / 1000.0,
                      stat_frames_ > 0 ? stat_encode_us_ / stat_frames_ : 0);
             stat_frames_ = 0;

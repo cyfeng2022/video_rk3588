@@ -18,6 +18,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -48,6 +49,12 @@ public:
     // 喂狗：某路数据流产出一帧时调用
     void Feed(const std::string& name);
 
+    // 挂起一路监控：检测门控关闭期间 V4L2 通道故意不出帧，不应计超时
+    void SuspendStream(const std::string& name);
+
+    // 恢复一路监控：门控开启，重置该路计时并清零软恢复失败计数
+    void ResumeStream(const std::string& name);
+
     // 设置软件恢复回调（超时时优先调用，重启指定通道）
     // 回调返回 true 表示恢复成功，false 表示恢复失败
     using SoftRecoverCallback = std::function<bool(const std::string& stream_name)>;
@@ -59,9 +66,24 @@ public:
     // 停止监控线程
     void Stop();
 
-    // 执行硬重启: 先落盘日志+sync,再 reboot() 系统调用(需 root/CAP_SYS_BOOT)。
+    // 执行硬重启: 先把内核日志(dmesg/lsusb)落盘,再落盘应用日志+sync,
+    // 最后 reboot() 系统调用(需 root/CAP_SYS_BOOT)。
+    // reason 会写入内核日志文件名头部，便于区分是哪条路径触发的重启。
     // 成功路径不返回; 失败(如权限不足 EPERM)会记录错误到 stderr 与日志文件后 _exit(1)。
-    static void HardRebootNow();
+    // 返回 false 表示被"重启循环保护"抑制(未重启)，调用方应降级运行。
+    static bool HardRebootNow(const std::string& reason = "unspecified");
+
+    // --- 设备恢复互斥门 ---
+    // 采集线程内的 SDK 重连(DvsCapture::ReconnectSdk)与应用层的通道重建
+    // (Application::RestartChannel)会操作同一路 USB 设备，并发执行等于对同一台
+    // 相机连续做 Close / USB 复位 / Open，导致"刚恢复又掉线"。
+    // 两者必须通过该门串行化：同一时刻只允许一个恢复者。
+    // TryBegin 为非阻塞；End 必须由加锁的同一线程调用。
+    static bool   TryBeginDeviceRecovery();
+    static void   EndDeviceRecovery();
+    static bool   IsDeviceRecoveryInProgress();
+    // 当前恢复已持续时长（秒），无恢复进行中返回 0
+    static double DeviceRecoveryElapsedSec();
 
 private:
     void MonitorLoop();
@@ -78,6 +100,9 @@ private:
 
     // 各路软件恢复失败次数（累计达到 soft_reboot_limit 后触发系统 reboot）
     std::unordered_map<std::string, int> soft_fail_counts_;
+
+    // 被挂起的流（检测门控关闭期间），监控线程跳过超时判定
+    std::unordered_set<std::string> suspended_;
 
     // 硬件看门狗 fd
     int hw_fd_ = -1;

@@ -100,8 +100,18 @@ bool Pipeline::Prepare(const PipelineConfig& cfg) {
         return false;
     }
 
-    // 6. 初始化网络发送器
-    sender_->Init(cfg_.server_ip, cfg_.server_port, cfg_.transport);
+    // 6. 初始化网络发送器（1..N 个目标）
+    std::vector<std::string> targets = cfg_.servers;
+    if (targets.empty() && !cfg_.server_ip.empty()) targets.push_back(cfg_.server_ip);
+    if (targets.size() > 1 && cfg_.backend != "gst") {
+        // 自研 socket 后端目前只支持单目标，避免"配置了但只发一路"的静默行为
+        LOG_WARN("channel [{}] {} targets require backend=gst, current backend={}, only first target used",
+                 tag, targets.size(), cfg_.backend.c_str());
+        targets.resize(1);
+    }
+    sender_->Init(targets.empty() ? cfg_.server_ip : targets.front(),
+                  cfg_.server_port, cfg_.transport);
+    sender_->SetServers(targets, cfg_.server_port);
 
     // 7. 逆序启动下游三阶段（sender / encoder / converter）
     //    数据源采集线程由 StartSources() 启动，实现多通道首帧对齐
@@ -121,9 +131,14 @@ bool Pipeline::Prepare(const PipelineConfig& cfg) {
     prepared_.store(true);
     const char* src_name = (cfg_.source_type == SourceType::DVS_CAMERA)
                            ? "DVS" : "V4L2";
-    LOG_INFO("Pipeline prepared [{}]: {}x{}@{} -> {}:{} ({}/{})",
+    std::string dest;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (i) dest += ", ";
+        dest += targets[i] + ":" + std::to_string(cfg_.server_port);
+    }
+    LOG_INFO("Pipeline prepared [{}]: {}x{}@{} -> {} ({} target(s), {}/{})",
              src_name, src_info.width, src_info.height,
-             enc_cfg.fps, cfg_.server_ip.c_str(), cfg_.server_port,
+             enc_cfg.fps, dest, targets.size(),
              cfg_.backend.c_str(),
              cfg_.transport == Transport::UDP ? "UDP" : "TCP");
     return true;

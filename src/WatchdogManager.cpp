@@ -11,7 +11,48 @@
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <ctime>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <algorithm>
+#include <string>
 #include <vector>
+
+namespace {
+
+// 设备恢复互斥门：采集线程 SDK 重连与应用层通道重建共用（见头文件说明）
+std::timed_mutex       g_device_recovery_mtx;
+std::atomic<bool>      g_device_recovery_active{false};
+std::atomic<long long> g_device_recovery_begin_us{0};
+
+long long SteadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+bool WatchdogManager::TryBeginDeviceRecovery() {
+    if (!g_device_recovery_mtx.try_lock()) return false;
+    g_device_recovery_begin_us.store(SteadyNowUs(), std::memory_order_relaxed);
+    g_device_recovery_active.store(true, std::memory_order_release);
+    return true;
+}
+
+void WatchdogManager::EndDeviceRecovery() {
+    g_device_recovery_active.store(false, std::memory_order_release);
+    g_device_recovery_mtx.unlock();
+}
+
+bool WatchdogManager::IsDeviceRecoveryInProgress() {
+    return g_device_recovery_active.load(std::memory_order_acquire);
+}
+
+double WatchdogManager::DeviceRecoveryElapsedSec() {
+    long long begin = g_device_recovery_begin_us.load(std::memory_order_relaxed);
+    if (begin == 0) return 0.0;
+    return static_cast<double>(SteadyNowUs() - begin) / 1e6;
+}
 
 WatchdogManager::WatchdogManager() {}
 
@@ -39,6 +80,23 @@ void WatchdogManager::Feed(const std::string& name) {
     auto it = feed_times_.find(name);
     if (it != feed_times_.end()) {
         it->second = std::chrono::steady_clock::now();
+    }
+}
+
+void WatchdogManager::SuspendStream(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (suspended_.insert(name).second) {
+        LOG_INFO("[watchdog] stream '{}' suspended (detection gate closed)", name);
+    }
+}
+
+void WatchdogManager::ResumeStream(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (suspended_.erase(name) > 0) {
+        // 恢复时重置计时，给通道重新出帧的宽限期；同时清零软恢复失败计数
+        feed_times_[name] = std::chrono::steady_clock::now();
+        soft_fail_counts_[name] = 0;
+        LOG_INFO("[watchdog] stream '{}' resumed (detection gate open)", name);
     }
 }
 
@@ -100,6 +158,7 @@ void WatchdogManager::MonitorLoop() {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             for (const auto& [name, last_feed] : feed_times_) {
+                if (suspended_.count(name) > 0) continue;  // 门控挂起，不计超时
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                     now - last_feed).count();
                 if (elapsed > cfg_.timeout_seconds) {
@@ -143,12 +202,159 @@ void WatchdogManager::MonitorLoop() {
                       "triggering system reboot!",
                       stream_name, cfg_.soft_reboot_limit, cfg_.soft_reboot_limit);
 
-            HardRebootNow();
+            if (!HardRebootNow("stream '" + stream_name + "' no data for >" +
+                               std::to_string(cfg_.timeout_seconds) + "s")) {
+                // 重启被循环保护抑制（30min 内 ≥ 3 次 reboot）：
+                // 不再降级除名（两路缺一不可，单路流无意义），
+                // 继续让该路留在监控表里 → 每秒 MonitorLoop 会再次进入 soft recover 分支，
+                // 让它带着 soft_fail_counts_ 在下次 reboot 窗口恢复时自动触发 reboot。
+                // 同时保留现有降级日志，便于定位。
+                LOG_ERROR("[watchdog] stream '{}' reboot suppressed (loop guard active), "
+                          "will keep retrying soft recover until reboot allowed. "
+                          "NOT running degraded - all channels required.", stream_name);
+            }
         }
     }
 }
 
-void WatchdogManager::HardRebootNow() {
+namespace {
+
+constexpr int         kRebootWindowSec   = 1800;   // 保护窗口: 30 分钟
+constexpr int         kRebootMaxInWindow = 3;      // 窗口内允许的最大重启次数
+constexpr const char* kRebootHistoryPath = "./logs/reboot_history";
+
+constexpr const char* kKernelLogDir  = "./logs";   // 内核日志保存目录
+constexpr int         kKernelLogKeep = 10;         // 最多保留份数（每份约几十~几百 KB）
+
+// 执行命令并把输出追加到文件；命令内部有 timeout，避免 USB 栈卡死时阻塞重启
+void AppendCmdOutput(const char* cmd, FILE* fp) {
+    FILE* p = ::popen(cmd, "r");
+    if (!p) {
+        ::fprintf(fp, "(popen failed: %s)\n", ::strerror(errno));
+        return;
+    }
+    char buf[4096];
+    size_t n = 0;
+    while ((n = ::fread(buf, 1, sizeof(buf), p)) > 0) {
+        ::fwrite(buf, 1, n, fp);
+    }
+    ::pclose(p);
+}
+
+// 删除最旧的 kernel_*.log，只保留最近 keep 份
+void PruneKernelLogs(const std::string& dir, int keep) {
+    std::vector<std::string> files;
+    if (DIR* d = ::opendir(dir.c_str())) {
+        while (struct dirent* e = ::readdir(d)) {
+            std::string n = e->d_name;
+            if (n.rfind("kernel_", 0) == 0 && n.size() > 11 &&
+                n.compare(n.size() - 4, 4, ".log") == 0) {
+                files.push_back(dir + "/" + n);
+            }
+        }
+        ::closedir(d);
+    }
+    if (static_cast<int>(files.size()) <= keep) return;
+    std::sort(files.begin(), files.end());   // 文件名含时间戳，字典序即时间序
+    int remove_n = static_cast<int>(files.size()) - keep;
+    for (int i = 0; i < remove_n; ++i) ::unlink(files[i].c_str());
+}
+
+// 重启前保存内核日志。
+// 相机固件卡死时，dmesg 里通常留有 USB disconnect/reset/-71/-110 等线索，
+// 但 ring buffer 在重启后就没了，所以必须在 reboot() 之前落盘。
+void DumpKernelLog(const std::string& reason) {
+    ::mkdir(kKernelLogDir, 0755);
+    PruneKernelLogs(kKernelLogDir, kKernelLogKeep - 1);  // 预留本次要写的那份
+
+    std::time_t now = std::time(nullptr);
+    char stamp[32] = {0};
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", std::localtime(&now));
+
+    std::string path = std::string(kKernelLogDir) + "/kernel_" + stamp + ".log";
+    FILE* fp = ::fopen(path.c_str(), "w");
+    if (!fp) {
+        LOG_ERROR("[watchdog] failed to create kernel log {}: {}", path, ::strerror(errno));
+        return;
+    }
+
+    char timebuf[64] = {0};
+    std::strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+    double uptime = 0.0;
+    if (FILE* u = ::fopen("/proc/uptime", "r")) {
+        if (::fscanf(u, "%lf", &uptime) != 1) uptime = 0.0;
+        ::fclose(u);
+    }
+
+    ::fprintf(fp, "== kernel log dump before reboot ==\n"
+                  "time   : %s (epoch %ld)\n"
+                  "uptime : %.1f s\n"
+                  "reason : %s\n\n",
+                  timebuf, static_cast<long>(now), uptime, reason.c_str());
+
+    ::fprintf(fp, "----- dmesg -----\n");
+    AppendCmdOutput("timeout 5 dmesg --time-format iso 2>&1 || timeout 5 dmesg 2>&1", fp);
+
+    ::fprintf(fp, "\n----- lsusb -t -----\n");
+    AppendCmdOutput("timeout 3 lsusb -t 2>&1", fp);
+
+    ::fprintf(fp, "\n----- usb devices -----\n");
+    AppendCmdOutput("timeout 3 sh -c 'for d in /sys/bus/usb/devices/*; do "
+                    "echo \"$d idVendor=$(cat $d/idVendor 2>/dev/null) "
+                    "idProduct=$(cat $d/idProduct 2>/dev/null) "
+                    "product=$(cat $d/product 2>/dev/null) "
+                    "authorized=$(cat $d/authorized 2>/dev/null)\"; done' 2>&1", fp);
+
+    ::fflush(fp);
+    ::fsync(::fileno(fp));
+    ::fclose(fp);
+    LOG_WARN("[watchdog] kernel log dumped to {} before reboot (reason: {})", path, reason);
+}
+
+
+// 重启循环保护：某些硬件故障（如 DVS 需断电才能复位）重启无法恢复，
+// 此时无限重启比降级运行更糟。
+// 返回 true = 允许重启（并已记录本次）；false = 命中循环保护，拒绝重启。
+bool RebootGuardAllow() {
+    std::vector<long> all;
+    if (FILE* f = ::fopen(kRebootHistoryPath, "r")) {
+        long v = 0;
+        while (::fscanf(f, "%ld", &v) == 1) all.push_back(v);
+        ::fclose(f);
+    }
+
+    long now = static_cast<long>(::time(nullptr));
+    std::vector<long> recent;
+    recent.reserve(all.size() + 1);
+    for (long t : all) {
+        if (now - t >= 0 && now - t < kRebootWindowSec) recent.push_back(t);
+    }
+
+    if (static_cast<int>(recent.size()) >= kRebootMaxInWindow) {
+        LOG_ERROR("[watchdog] reboot suppressed: {} reboots within {}s, "
+                  "reboot loop protection active - running degraded",
+                  static_cast<int>(recent.size()), kRebootWindowSec);
+        return false;
+    }
+
+    recent.push_back(now);
+    ::mkdir("./logs", 0755);
+    if (FILE* f = ::fopen(kRebootHistoryPath, "w")) {
+        for (long t : recent) ::fprintf(f, "%ld\n", t);
+        ::fclose(f);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool WatchdogManager::HardRebootNow(const std::string& reason) {
+    // 检查必须在 Logger::shutdown() 之前：被抑制时要保持日志可用
+    if (!RebootGuardAllow()) return false;
+
+    // 重启后内核 ring buffer 会清空：先把 dmesg / USB 拓扑落盘，供事后定位故障
+    DumpKernelLog(reason);
+
     Logger::shutdown();              // 先落盘: reboot 成功后不再有机会写日志
     ::sync();
     ::reboot(LINUX_REBOOT_CMD_RESTART);

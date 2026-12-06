@@ -67,6 +67,16 @@ void GstSender::Init(const std::string& server_ip, int server_port,
     server_ip_   = server_ip;
     server_port_ = server_port;
     transport_   = transport;
+    // 多目标由 SetServers 显式设置；此处清空避免复用旧列表
+    servers_.clear();
+}
+
+void GstSender::SetServers(const std::vector<std::string>& ips, int port) {
+    servers_.clear();
+    for (const auto& ip : ips) {
+        if (!ip.empty()) servers_.push_back(ip);
+    }
+    if (port > 0) server_port_ = port;
 }
 
 bool GstSender::Start(BlockingQueue<EncPacket>* in_queue) {
@@ -99,17 +109,35 @@ void GstSender::Stop() {
 void GstSender::PushLoop() {
     // 1. 构建 pipeline
     //    appsrc block=true 满了阻塞背压；sync=false 降低 udpsink 延迟
-    char launch[512];
-    std::snprintf(launch, sizeof(launch),
-        "appsrc name=src block=true is-live=true do-timestamp=true "
-        "format=time "
+    //    多目标：rtph264pay 之后用 tee 复制已打包的 RTP 包，每条分支各自带 queue，
+    //    避免某一条 udpsink 短暂拥塞时拖住其他分支；不做二次 RTP 打包/编码。
+    std::vector<std::string> targets = servers_;
+    if (targets.empty() && !server_ip_.empty()) targets.push_back(server_ip_);
+    if (targets.empty()) {
+        LOG_ERROR("[{}] no destination configured (servers/server_ip both empty)", log_tag_);
+        running_ = false;
+        return;
+    }
+
+    std::string launch =
+        "appsrc name=src block=true is-live=true do-timestamp=true format=time "
         "! h264parse config-interval=-1 "
-        "! rtph264pay pt=96 name=pay "
-        "! udpsink host=%s port=%d sync=false async=false",
-        server_ip_.c_str(), server_port_);
+        "! rtph264pay pt=96 name=pay ";
+    const std::string sink_opts = " sync=false async=false";
+    if (targets.size() == 1) {
+        launch += "! udpsink host=" + targets[0] +
+                  " port=" + std::to_string(server_port_) + sink_opts;
+    } else {
+        launch += "! tee name=t ";
+        for (const auto& ip : targets) {
+            launch +=
+                "t. ! queue leaky=downstream max-size-buffers=100 max-size-bytes=0 max-size-time=0 "
+                "! udpsink host=" + ip + " port=" + std::to_string(server_port_) + sink_opts + " ";
+        }
+    }
 
     GError* err = nullptr;
-    GstElement* pipe = gst_parse_launch(launch, &err);
+    GstElement* pipe = gst_parse_launch(launch.c_str(), &err);
     if (!pipe) {
         LOG_ERROR("[{}] gst_parse_launch failed: {} ({})", log_tag_,
                   err ? err->message : "?", server_ip_);
@@ -159,6 +187,15 @@ void GstSender::PushLoop() {
     uint64_t stat_pkts = 0, stat_bytes = 0;
     auto stat_last = std::chrono::steady_clock::now();
 
+    // 目标描述（用于统计日志）
+    std::string dest_desc;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (i) dest_desc += ", ";
+        dest_desc += targets[i] + ":" + std::to_string(server_port_);
+    }
+    if (targets.size() > 1)
+        dest_desc += " (" + std::to_string(targets.size()) + " targets)";
+
     while (running_) {
         EncPacket pkt;
         if (!in_queue_->Pop(pkt, 500)) {
@@ -192,9 +229,12 @@ void GstSender::PushLoop() {
         // 每3秒输出吞吐统计
         auto now = std::chrono::steady_clock::now();
         if (now - stat_last >= std::chrono::seconds(3)) {
-            LOG_INFO("[{}] GST stats: {} pkts, {} KB/s -> {}:{}",
-                     log_tag_, stat_pkts, stat_bytes / 1024.0,
-                     server_ip_, server_port_);
+            // 统计窗口为 3s：KB/3s 才是原始量，Mbps 为折算码率（多目标时每路实际相同）
+            double elapsed_s = std::chrono::duration<double>(now - stat_last).count();
+            if (elapsed_s <= 0.0) elapsed_s = 3.0;
+            double mbps = stat_bytes * 8.0 / elapsed_s / 1000000.0;
+            LOG_INFO("[{}] GST stats: {} pkts, {} KB/3s ({:.2f} Mbps) -> {}",
+                     log_tag_, stat_pkts, stat_bytes / 1024.0, mbps, dest_desc);
             stat_pkts = 0; stat_bytes = 0; stat_last = now;
         }
     }

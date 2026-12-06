@@ -22,12 +22,14 @@
 #include <memory>
 #include <functional>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <algorithm>
 
 // DVS 事件数据结构（与多数厂商 SDK 兼容的通用定义）
 // 极性语义与 SDK Event2D 一致：0=亮度下降, 1=亮度上升
-// 字段顺序与 SDK Event2D 完全一致，sizeof=16B，ConvertEvents 可直接 memcpy
+// 字段顺序与 SDK Event2D 完全一致，sizeof=16B，可直接按视图读取/原地修改
 struct DvsEvent {
     uint16_t x;             // 像素列坐标
     uint16_t y;             // 像素行坐标
@@ -77,8 +79,9 @@ public:
     // 打开设备并初始化 SDK（返回传感器分辨率）
     virtual bool Open(int& out_width, int& out_height) = 0;
     // 轮询一批事件（非阻塞，返回事件数；0 表示无事件）
-    // events 缓冲区由调用方提供
-    virtual size_t PollEvents(DvsEvent* events, size_t max_count) = 0;
+    // out_events 返回内部缓冲区视图（所有权归实现方），避免整批拷贝到调用方缓冲。
+    // 指针在下一次 PollEvents 调用前有效；调用方可只读或原地修改，但不得释放。
+    virtual size_t PollEvents(DvsEvent** out_events) = 0;
     // 关闭设备
     virtual void Close() = 0;
 
@@ -94,6 +97,10 @@ public:
     // 返回 false 表示 SDK 无丢弃统计
     virtual bool GetDroppedCount(uint64_t& out) { (void)out; return false; }
 
+    // 获取异步缓冲区中尚未消费的事件数（backlog）
+    // 返回 false 表示 SDK 无内部缓冲（如同步模式）
+    virtual bool GetAvailableEvents(size_t& out) { (void)out; return false; }
+
     // 录制原始数据流到 raw 文件（可选实现）
     // 典型实现：调用 DvsCamera::startRecording/stopRecording
     // 默认空实现，MockDvsSdk/DummyDvsSdk 不需要录制
@@ -107,7 +114,7 @@ struct DvsConfig {
     int         fps         = 30;       // 渲染输出帧率
     PixelFmt    out_format  = PixelFmt::BGR888;  // 渲染输出格式
     int         pool_size   = 4;        // dma-buf 池大小
-    size_t      event_batch = 65536;    // 单次轮询最大事件数（高事件率需较大值）
+    size_t      event_batch = 65536;    // 已废弃：保留仅为兼容旧配置，限流请改用 max_buffer_events
     std::string output_mode = "rendered";  // 输出模式: rendered(可视化) / raw_map(算法用)
     RenderMode  render_mode = RenderMode::RED_GREEN;  // 渲染配色（仅 BGR888 生效）
     int         render_brightness = 8;  // 渲染亮度增益（1~32，默认8，越大越亮越饱和）
@@ -175,6 +182,12 @@ public:
 private:
     void CaptureLoop();
 
+    // 渲染线程：从任务队列取冻结槽，完成 Render + 输出帧，再 Reset 释放槽
+    void RenderLoop();
+    // 组装并投递一帧到检测队列/推流队列；返回 false 表示下游已停止
+    bool EmitFrame(const std::shared_ptr<DmaBuffer>& buf, uint64_t pts,
+                   bool has_stat, uint32_t event_count);
+
     // 获取一个空闲的渲染目标 buffer
     std::shared_ptr<DmaBuffer> AcquireBuffer();
     void ReleaseBuffer(int fd);
@@ -199,7 +212,6 @@ private:
     FrameInfo                            info_;
     std::unique_ptr<IDvsSdk>             sdk_;
     std::unique_ptr<IEventRenderer>      renderer_;
-    std::unique_ptr<DvsEvent[]>          event_buf_;
 
     // 重连策略
     enum class Strategy { kSdk, kReboot };
@@ -246,6 +258,33 @@ private:
         std::atomic<bool>   alive{true};
     };
     std::vector<std::shared_ptr<PoolReleaser>> releasers_;
+
+    // === 双累积器 + 渲染线程 ===
+    // 默认渲染器创建两份实例：采集线程累积到 active 槽，渲染线程渲染冻结槽，
+    // 使 Render 不再占用事件轮询时间。注入自定义渲染器时退回单线程路径。
+    struct RenderJob {
+        int                        slot = 0;
+        std::shared_ptr<DmaBuffer> buf;
+        uint64_t                   pts = 0;
+        bool                       has_stat = false;
+        uint32_t                   event_count = 0;
+    };
+
+    std::unique_ptr<IEventRenderer> renderers_[2];
+    int                 active_slot_    = 0;
+    bool                double_buffer_  = false;
+
+    std::thread              render_thread_;
+    std::mutex               render_mtx_;
+    std::condition_variable  render_cv_;       // 通知渲染线程有新任务
+    std::condition_variable  render_free_cv_;  // 通知采集线程某槽已空
+    std::deque<RenderJob>    render_jobs_;
+    bool                     slot_free_[2] = {true, true};
+    bool                     render_stop_  = false;
+    std::atomic<bool>        downstream_stopped_{false};
+    std::atomic<uint64_t>    stat_render_us_{0};
+    std::atomic<uint64_t>    stat_sync_us_{0};
+    std::atomic<uint64_t>    stat_render_frames_{0};
 
     std::thread              thread_;
     std::atomic<bool>        running_{false};
@@ -322,23 +361,25 @@ public:
         return true;
     }
 
-    size_t PollEvents(DvsEvent* events, size_t max_count) override {
+    size_t PollEvents(DvsEvent** out_events) override {
         auto now = std::chrono::steady_clock::now();
         auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
             now - last_call_).count();
         last_call_ = now;
 
-        // 根据时间间隔计算应产生的事件数
+        // 根据时间间隔计算应产生的事件数（上限 1M，避免长时间未轮询时暴涨）
         size_t target = (size_t)((double)target_eps_ * elapsed_us / 1000000.0);
-        size_t count = std::min(target, max_count);
+        size_t count = std::min(target, (size_t)1 << 20);
 
         // 产生随机事件（位置随机，极性随机）
+        buf_.resize(count);
         for (size_t i = 0; i < count; ++i) {
-            events[i].x = rand() % width_;
-            events[i].y = rand() % height_;
-            events[i].polarity = rand() % 2;  // 0/1, 与 SDK 一致
-            events[i].timestamp = last_ts_++;
+            buf_[i].x = rand() % width_;
+            buf_[i].y = rand() % height_;
+            buf_[i].polarity = rand() % 2;  // 0/1, 与 SDK 一致
+            buf_[i].timestamp = last_ts_++;
         }
+        *out_events = buf_.data();
         return count;
     }
 
@@ -361,6 +402,7 @@ private:
     int target_eps_;
     uint64_t last_ts_ = 0;
     std::chrono::steady_clock::time_point last_call_;
+    std::vector<DvsEvent> buf_;  // 内部事件缓冲，PollEvents 返回其视图
 };
 
 #endif // VIDEO_PIPELINE_DVS_CAPTURE_H

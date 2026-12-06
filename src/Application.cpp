@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <unistd.h>
 #include <thread>
@@ -25,12 +26,23 @@
 #include <algorithm>
 #include <future>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <unistd.h>
 
 std::atomic<bool> Application::s_exit{false};
+
+// 拼接推流目标描述："ip1:port, ip2:port ..."
+static std::string FormatDestList(const std::vector<std::string>& ips, int port) {
+    std::string out;
+    for (size_t i = 0; i < ips.size(); ++i) {
+        if (i) out += ", ";
+        out += ips[i] + ":" + std::to_string(port);
+    }
+    return out;
+}
 
 // =====================================================================
 // DVS SDK 占位实现（未编译 DvsenseDriver 时使用）
@@ -44,20 +56,26 @@ public:
         LOG_INFO("DummyDvsSdk opened (replace with real SDK)");
         return true;
     }
-    size_t PollEvents(DvsEvent* events, size_t max_count) override {
-        if (!running_) return 0;
-        size_t n = std::min(max_count, (size_t)50);
-        for (size_t i = 0; i < n; ++i) {
-            events[i].x = (uint16_t)(rand() % 1280);
-            events[i].y = (uint16_t)(rand() % 720);
-            events[i].timestamp = NowUs();
-            events[i].polarity = rand() % 2;  // 0/1, 与 SDK 一致
+    size_t PollEvents(DvsEvent** out_events) override {
+        if (!running_) {
+            *out_events = nullptr;
+            return 0;
         }
+        size_t n = 50;
+        buf_.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            buf_[i].x = (uint16_t)(rand() % 1280);
+            buf_[i].y = (uint16_t)(rand() % 720);
+            buf_[i].timestamp = NowUs();
+            buf_[i].polarity = rand() % 2;  // 0/1, 与 SDK 一致
+        }
+        *out_events = buf_.data();
         return n;
     }
     void Close() override { running_ = false; }
 private:
     bool running_ = false;
+    std::vector<DvsEvent> buf_;  // 内部事件缓冲，PollEvents 返回其视图
 };
 
 // =====================================================================
@@ -266,9 +284,10 @@ std::unique_ptr<Pipeline> Application::CreateChannel(const ChannelConfig& ch) {
     // 数据源由 SourceFactory 按 ch.type 创建并注入（v4l2/dvs 均走工厂，新增类型无需改此处）
     pipeline->SetVideoSource(SourceFactory::Instance().Create(ch.type, ch));
 
-    LOG_INFO("[{}] starting: type={}, {}x{}@{}fps, bitrate={}, → {}:{}",
+    std::string dest = FormatDestList(cfg.servers, cfg.server_port);
+    LOG_INFO("[{}] starting: type={}, {}x{}@{}fps, bitrate={}, → {}",
              ch.name, ch.type, cfg.cap_width, cfg.cap_height, cfg.cap_fps,
-             cfg.bitrate, cfg.server_ip, cfg.server_port);
+             cfg.bitrate, dest);
 
     // 注册看门狗：每帧采集成功后喂狗，超时无数据即触发系统复位
     watchdog_.RegisterStream(ch.name);
@@ -355,18 +374,24 @@ bool Application::CreatePipelines() {
 
         // 数据源由 SourceFactory 按 ch.type 创建并注入
         auto src = SourceFactory::Instance().Create(ch.type, ch);
-        // 检测门控:DVS 通道旁挂检测队列 + 推流门控
-        if (det_enabled && ch.type == "dvs" && detector_scheduler_) {
-            src->SetDetectionQueue(&detector_scheduler_->det_queue);
+        // 检测门控:所有通道(包括 V4L2)旁挂推流门控
+        // 相机始终采集(保持 USB 活跃不 autosuspend),门控只拦截 Push 到下游队列
+        if (det_enabled && detector_scheduler_) {
             src->SetStreamGate(&detector_scheduler_->stream_active);
+            if (ch.type == "dvs") {
+                src->SetDetectionQueue(&detector_scheduler_->det_queue);
+            }
         }
         pc.pipeline->SetVideoSource(std::move(src));
 
-        LOG_INFO("[{}] preparing: type={}, {}x{}@{}fps, bitrate={}, → {}:{}",
+        std::string dest = FormatDestList(cfg.servers, cfg.server_port);
+        LOG_INFO("[{}] preparing: type={}, {}x{}@{}fps, bitrate={}, → {}",
                  ch.name, ch.type, cfg.cap_width, cfg.cap_height, cfg.cap_fps,
-                 cfg.bitrate, cfg.server_ip, cfg.server_port);
+                 cfg.bitrate, dest);
 
-        watchdog_.RegisterStream(ch.name);
+        // 看门狗注册延后到阶段 2 StartSources 成功之后：
+        // Prepare/StartSources 失败的通道不进入监控，避免"注册了但永远不喂狗"
+        // 导致软恢复总是找不到 Pipeline 实例、白白耗尽 soft_reboot_limit 触发 reboot
         pc.pipeline->SetWatchdogFeed([this, name = ch.name]() {
             watchdog_.Feed(name);
         });
@@ -391,6 +416,7 @@ bool Application::CreatePipelines() {
     // Prepare 超时阈值(秒):SDK 卡死时避免主线程永久阻塞
     // DVS 相机初始化(含 ERC)正常需 ~15s,留余量设 60s
     const int PREPARE_TIMEOUT_SEC = 60;
+    bool any_failed = false;
     for (size_t i = 0; i < prepared.size(); ++i) {
         // 用 wait_for 做超时检测,避免 camera_->start() 卡死时永久阻塞
         auto status = futures[i].wait_for(std::chrono::seconds(PREPARE_TIMEOUT_SEC));
@@ -399,55 +425,56 @@ bool Application::CreatePipelines() {
                       "try killall video_pipeline and replug USB",
                       prepared[i].name, PREPARE_TIMEOUT_SEC);
             prepared[i].ok = false;
+            any_failed = true;
             // 注意:future 仍 valid,析构时 async 线程会被强制清理
         } else {
             prepared[i].ok = futures[i].get();
+            if (!prepared[i].ok) any_failed = true;
         }
         if (!prepared[i].ok) {
-            // 单通道失败不致命:跳过该通道,剩余通道继续运行
-            LOG_WARN("[{}] pipeline prepare failed, skipping this channel", prepared[i].name);
+            // 任一启用通道 Prepare 失败 → 全部 abort。
+            // 设计原则:两路缺一不可,单路流无业务意义。
+            // 让进程退出后由 systemd 自动重启,或用户手动介入。
+            LOG_ERROR("[{}] pipeline prepare FAILED - aborting (all channels required)",
+                      prepared[i].name);
             continue;
         }
         LOG_INFO("[{}] prepared", prepared[i].name);
         success_count++;
     }
 
-    // 全部通道 Prepare 失败才退出
-    if (success_count == 0) {
-        LOG_ERROR("all channels failed to prepare, aborting");
+    if (any_failed) {
+        LOG_ERROR("aborting: one or more required channels failed to prepare "
+                  "(success={}/required={})", success_count, prepared.size());
+        // 等待所有 async Prepare 线程收尾,避免 future 析构时阻塞主线程
+        for (auto& f : futures) {
+            if (f.valid()) f.wait();
+        }
         return false;
     }
 
     // 阶段 2：同步启动所有数据源（首帧对齐）
-    LOG_INFO("{} channel(s) prepared, starting sources...", success_count);
+    LOG_INFO("starting sources for all prepared channels...");
+    bool start_any_failed = false;
     for (auto& pc : prepared) {
-        if (!pc.ok) continue;  // 跳过 Prepare 失败的通道
-
-        // 检测门控启用时,V4L2 通道暂不启动采集(等检测到目标再 StartSources)
-        bool skip_start = false;
-        if (det_enabled) {
-            const auto& ch = *std::find_if(config_.channels.begin(), config_.channels.end(),
-                [&](const ChannelConfig& c){ return c.name == pc.name; });
-            if (ch.type != "dvs") {
-                skip_start = true;
-                LOG_INFO("[{}] detection gate: prepared, waiting for target before streaming", pc.name);
-            }
+        if (!pc.ok) continue;  // Prepare 失败的通道已在上面被 any_failed 拦截
+        if (!pc.pipeline->StartSources()) {
+            // 任一通道 StartSources 失败 → 全部 abort
+            // 设计原则:两路缺一不可
+            LOG_ERROR("[{}] StartSources FAILED - aborting (all channels required)", pc.name);
+            start_any_failed = true;
+            continue;
         }
-        if (!skip_start) {
-            if (!pc.pipeline->StartSources()) {
-                // StartSources 失败不致命:跳过该通道
-                LOG_WARN("[{}] StartSources failed, skipping this channel", pc.name);
-                continue;
-            }
-            LOG_INFO("[{}] running", pc.name);
-        }
+        LOG_INFO("[{}] running", pc.name);
         pipelines_.push_back(std::move(pc.pipeline));
         pipeline_names_.push_back(pc.name);
+        // 通道真正开始出帧后才纳入看门狗监控
+        watchdog_.RegisterStream(pc.name);
     }
 
-    // 全部通道启动失败才退出
-    if (pipelines_.empty()) {
-        LOG_ERROR("no channel started successfully, aborting");
+    if (start_any_failed) {
+        LOG_ERROR("aborting: one or more required channels failed to start sources "
+                  "(running={}/required={})", (int)pipelines_.size(), prepared.size());
         return false;
     }
 
@@ -462,47 +489,22 @@ bool Application::CreatePipelines() {
 
     // === 检测门控:设置回调并启动检测线程 ===
     if (det_enabled && detector_scheduler_) {
-        // 辅助:按通道名查找 config_.channels 中的配置
-        auto find_ch = [this](const std::string& name) -> const ChannelConfig* {
-            for (const auto& ch : config_.channels)
-                if (ch.name == name) return &ch;
-            return nullptr;
-        };
-
-        // 开启推流:启动 V4L2 采集 + 两路 ForceKeyFrame
-        detector_scheduler_->on_stream_start = [this, find_ch]() {
+        // 开启推流:所有通道 ForceKeyFrame,确保接收端拿到 I 帧
+        // 相机本身不 Stop/Start,因为 SetStreamGate 已让采集循环自动门控 Push
+        detector_scheduler_->on_stream_start = [this]() {
             std::lock_guard<std::mutex> lk(channels_mutex_);
-            for (size_t i = 0; i < pipelines_.size(); ++i) {
-                if (!pipelines_[i]) continue;
-                const ChannelConfig* ch = find_ch(pipeline_names_[i]);
-                if (ch && ch->type != "dvs") {
-                    if (!pipelines_[i]->IsRunning()) {
-                        pipelines_[i]->StartSources();
-                        LOG_INFO("[{}] detection gate: V4L2 sources started",
-                                 pipeline_names_[i]);
-                    }
-                }
-                // 所有通道都 ForceKeyFrame,确保接收端拿到 I 帧
-                pipelines_[i]->ForceKeyFrame();
+            for (auto& p : pipelines_) {
+                if (!p) continue;
+                p->ForceKeyFrame();
             }
+            LOG_INFO("Detection gate: stream ACTIVE, forcing keyframes");
         };
-        // 关闭推流:暂停 V4L2 采集(下游 idle,DVS 由 stream_active 门控自动跳过 Push)
-        detector_scheduler_->on_stream_stop = [this, find_ch]() {
-            std::lock_guard<std::mutex> lk(channels_mutex_);
-            for (size_t i = 0; i < pipelines_.size(); ++i) {
-                if (!pipelines_[i]) continue;
-                const ChannelConfig* ch = find_ch(pipeline_names_[i]);
-                if (ch && ch->type != "dvs") {
-                    if (pipelines_[i]->IsRunning()) {
-                        pipelines_[i]->PauseSources();
-                        LOG_INFO("[{}] detection gate: V4L2 sources paused",
-                                 pipeline_names_[i]);
-                    }
-                }
-            }
+        // 关闭推流:同样不 Stop 相机,SetStreamGate 自动拦截 Push
+        detector_scheduler_->on_stream_stop = []() {
+            LOG_INFO("Detection gate: stream INACTIVE (gated)");
         };
         detector_scheduler_->Start();
-        LOG_INFO("Detection gate started, V4L2 waiting for first target detection");
+        LOG_INFO("Detection gate started, cameras always streaming, Push gated by stream_active");
     }
     return true;
 }
@@ -536,63 +538,109 @@ bool Application::RestartChannel(const std::string& name) {
         return false;
     }
 
-    // 找到对应的 Pipeline 实例并停止
-    for (size_t i = 0; i < pipelines_.size(); ++i) {
-        if (pipelines_[i] && pipeline_names_[i] == name) {
-            // 标记正在重启，防止重入
-            restarting_channels_.insert(name);
-            pipelines_[i]->Stop();
-            LOG_INFO("[{}] soft recover: pipeline stopped, rebuilding...", name);
-
-            // 重新创建 Pipeline
-            const auto& ch = config_.channels[idx];
-            auto new_pipeline = std::make_unique<Pipeline>();
-            PipelineConfig cfg = BuildPipelineConfig(ch);
-            cfg.name = ch.name;
-
-            // 数据源由 SourceFactory 按 ch.type 创建并注入
-            auto src = SourceFactory::Instance().Create(ch.type, ch);
-            // 检测门控:DVS 通道重新挂接检测队列 + 推流门控(与 CreatePipelines 一致)
-            // 否则重启后检测线程收不到帧,会按"持续无目标"处理并关闭推流
-            if (detector_scheduler_ && ch.type == "dvs") {
-                src->SetDetectionQueue(&detector_scheduler_->det_queue);
-                src->SetStreamGate(&detector_scheduler_->stream_active);
-            }
-            new_pipeline->SetVideoSource(std::move(src));
-
-            // 重新挂接看门狗喂狗回调(与 CreatePipelines 一致)
-            // 否则重启后的通道不再喂狗,看门狗超时后会反复软恢复直至触发系统 reboot
-            new_pipeline->SetWatchdogFeed([this, name = ch.name]() {
-                watchdog_.Feed(name);
-            });
-
-            // Prepare（Open + Init + 启动下游）
-            if (!new_pipeline->Prepare(cfg)) {
-                LOG_ERROR("[{}] soft recover: Prepare failed", name);
-                restarting_channels_.erase(name);
-                return false;
-            }
-            // 检测门控启用且当前无目标时,V4L2 通道不启动采集(等 on_stream_start 回调),
-            // 避免重启后在门控关闭期间绕过门控直接推流
-            bool skip_start = detector_scheduler_ && ch.type != "dvs" &&
-                              !detector_scheduler_->stream_active.load();
-            if (skip_start) {
-                LOG_INFO("[{}] soft recover: gate closed, waiting for target before streaming", name);
-            } else if (!new_pipeline->StartSources()) {
-                LOG_ERROR("[{}] soft recover: StartSources failed", name);
-                restarting_channels_.erase(name);
-                return false;
-            }
-
-            // 替换旧实例
-            pipelines_[i] = std::move(new_pipeline);
-            restarting_channels_.erase(name);
-            LOG_INFO("[{}] soft recover: channel restarted successfully", name);
-            return true;
+    // 按通道名定位 Pipeline 槽位。
+    // 注意：槽位里的指针允许为空 —— 上一次重建失败后槽位就是空的，
+    // 这里必须仍能命中并按"从头重建"处理，否则后续重试会永远报
+    // "pipeline instance not found"，3 次重试退化成 1 次即升级重启。
+    size_t slot = pipelines_.size();
+    for (size_t i = 0; i < pipeline_names_.size(); ++i) {
+        if (pipeline_names_[i] == name) {
+            slot = i;
+            break;
         }
     }
-    LOG_ERROR("[{}] soft recover: pipeline instance not found", name);
-    return false;
+    if (slot == pipelines_.size()) {
+        LOG_ERROR("[{}] soft recover: pipeline instance not found", name);
+        return false;
+    }
+
+    // === 设备恢复互斥门（仅 DVS 需要）===
+    // 采集线程可能正在 DvsCapture::ReconnectSdk 里做 Close + USB 复位 + 5~9s 枚举等待。
+    // 此时若并发重建，等于对同一台相机连做两轮复位，正是"刚恢复又掉线"的根因。
+    // V4L2 通道没有线程内自愈路径，不参与该门，避免 DVS 重连被 USB 重建连带打断。
+    const bool is_dvs = (config_.channels[idx].type == "dvs");
+    constexpr double kRecoveryDeferLimitSec = 20.0;  // 超过此时长视为重连卡死，强制接管
+    bool gate_locked = is_dvs && WatchdogManager::TryBeginDeviceRecovery();
+    struct RecoveryGuard {
+        bool held;
+        ~RecoveryGuard() { if (held) WatchdogManager::EndDeviceRecovery(); }
+    } recovery_guard{gate_locked};
+
+    if (is_dvs && !gate_locked) {
+        double elapsed = WatchdogManager::DeviceRecoveryElapsedSec();
+        if (elapsed < kRecoveryDeferLimitSec) {
+            // 采集线程正在自愈中：本轮不重复重建。
+            // 返回 true 让看门狗重置失败计数并给出一个宽限期；
+            // 若它最终失败，超时后会再次进来，届时 elapsed 超限 → 强制重建。
+            LOG_WARN("[{}] soft recover: device recovery in progress ({:.1f}s), "
+                     "defer rebuild to capture thread", name, elapsed);
+            return true;
+        }
+        LOG_ERROR("[{}] soft recover: device recovery stalled ({:.1f}s), forcing rebuild "
+                  "(Stop() will join the capture thread)", name, elapsed);
+    }
+
+    // 标记正在重启，防止重入
+    restarting_channels_.insert(name);
+
+    // 先移出旧实例：旧 Pipeline 持有 V4L2 设备 fd，必须在新 Prepare 之前
+    // 析构释放，否则新 VideoCapture Open 同一设备会报
+    // VIDIOC_S_FMT failed: Device or resource busy
+    if (pipelines_[slot]) {
+        auto old_pipeline = std::move(pipelines_[slot]);
+        old_pipeline->Stop();
+        LOG_INFO("[{}] soft recover: pipeline stopped, rebuilding...", name);
+        old_pipeline.reset();  // 立即析构 → VideoCapture 析构 → close(fd_)
+    } else {
+        LOG_WARN("[{}] soft recover: no live pipeline instance, rebuilding from scratch", name);
+    }
+
+    // 重新创建 Pipeline
+    const auto& ch = config_.channels[idx];
+    auto new_pipeline = std::make_unique<Pipeline>();
+    PipelineConfig cfg = BuildPipelineConfig(ch);
+    cfg.name = ch.name;
+
+    // 数据源由 SourceFactory 按 ch.type 创建并注入
+    auto src = SourceFactory::Instance().Create(ch.type, ch);
+    // 检测门控:所有通道(包括 V4L2)重新挂接推流门控(与 CreatePipelines 一致)
+    // 否则重启后门控失效,相机 Push 不受控
+    if (detector_scheduler_) {
+        src->SetStreamGate(&detector_scheduler_->stream_active);
+        if (ch.type == "dvs") {
+            src->SetDetectionQueue(&detector_scheduler_->det_queue);
+        }
+    }
+    new_pipeline->SetVideoSource(std::move(src));
+
+    // 重新挂接看门狗喂狗回调(与 CreatePipelines 一致)
+    // 否则重启后的通道不再喂狗,看门狗超时后会反复软恢复直至触发系统 reboot
+    new_pipeline->SetWatchdogFeed([this, name = ch.name]() {
+        watchdog_.Feed(name);
+    });
+
+    // Prepare（Open + Init + 启动下游）
+    if (!new_pipeline->Prepare(cfg)) {
+        LOG_ERROR("[{}] soft recover: Prepare failed, will retry from scratch", name);
+        restarting_channels_.erase(name);
+        return false;  // 槽位保持为空，下一次调用会按"从头重建"处理
+    }
+    // 重启后始终 StartSources（USB 必须立即 StreamOn 保持活跃，
+    // 门控通过 SetStreamGate 拦截 Push 即可，不需要 Stop 相机）
+    if (!new_pipeline->StartSources()) {
+        LOG_ERROR("[{}] soft recover: StartSources failed, will retry from scratch", name);
+        restarting_channels_.erase(name);
+        return false;
+    }
+    // 重启成功，恢复监控并重置超时计数
+    watchdog_.ResumeStream(name);
+    LOG_INFO("[{}] soft recover: restarted, Push gated by stream_active", name);
+
+    // 替换旧实例
+    pipelines_[slot] = std::move(new_pipeline);
+    restarting_channels_.erase(name);
+    LOG_INFO("[{}] soft recover: channel restarted successfully", name);
+    return true;
 }
 
 void Application::HeartbeatLoop() {
@@ -603,11 +651,12 @@ void Application::HeartbeatLoop() {
         return;
     }
 
-    // 收集所有启用通道的 server_ip
+    // 收集所有启用通道的推流目标（支持 1..N 台服务器）
     std::vector<std::string> target_ips;
     for (const auto& ch : config_.channels) {
-        if (ch.enabled && !ch.network.server_ip.empty()) {
-            target_ips.push_back(ch.network.server_ip);
+        if (!ch.enabled) continue;
+        for (const auto& ip : ch.network.servers) {
+            if (!ip.empty()) target_ips.push_back(ip);
         }
     }
     if (target_ips.empty()) {
@@ -757,7 +806,7 @@ void Application::CommandLoop() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
 
         // 与看门狗硬重启路径一致：不走优雅退出（DVS SDK/USB 停止可能卡住导致 reboot 执行不到）
-        WatchdogManager::HardRebootNow();  // 含 reboot 失败日志,不返回
+        WatchdogManager::HardRebootNow(std::string("remote command from ") + from_ip);  // 含 reboot 失败日志,不返回
         break;  // 不可达(HardRebootNow 内部 _exit),防御编译器告警
     }
 
@@ -778,6 +827,7 @@ void Application::WaitExit() {
 
     // 记录初始 CMA，用于计算运行期间消耗量
     int64_t cma_initial = ReadCmaFreeKb();
+    int cma_low_samples = 0;   // CMA 连续低于阈值的采样次数（采样周期 3s）
     int tick = 0;
     while (!s_exit.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -796,40 +846,119 @@ void Application::WaitExit() {
             } else {
                 LOG_WARN("CMA/dma-buf stats unavailable (read /proc failed)");
             }
+
+            // 维保重启检查（config.json 未开启则内部直接返回）
+            CheckMaintenanceReboot(cma_free, cma_low_samples);
         }
     }
 }
 
-void Application::Shutdown() {
-    // 先停止检测调度器(避免回调访问已销毁的 pipelines_)
-    if (detector_scheduler_) {
-        detector_scheduler_->Stop();
-        detector_scheduler_.reset();
+// 维保重启：整机 reboot，用于回收 CMA。
+// 注意：进程重启无法归还内核 CMA（实测泄漏在进程 dma-buf 之外），只有 reboot 能回收。
+// 触发条件（必须同时满足）：
+//   1) 当前处于每日维护窗口 [window_start_hour, window_end_hour)
+//   2) 可用 CMA 连续低于阈值达 cma_persist_sec 秒
+// 每天最多执行一次：用日期戳文件防止重启后在同一窗口内反复触发。
+void Application::CheckMaintenanceReboot(int64_t cma_free_kb, int& cma_low_samples) {
+    const auto& mr = config_.maintenance_reboot;
+    if (!mr.enabled || cma_free_kb < 0) return;
+
+    // ---------- 1) 跟踪连续低水位（窗口外也跟踪，进窗口时可立即判断）----------
+    const int64_t threshold_kb = static_cast<int64_t>(mr.cma_threshold_mb) * 1024;
+    if (cma_free_kb >= threshold_kb) {
+        cma_low_samples = 0;
+        return;                       // CMA 正常，无需任何动作
+    }
+    ++cma_low_samples;
+
+    // ---------- 2) 只在维护窗口内才允许重启 ----------
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_now{};
+    if (::localtime_r(&now, &tm_now) == nullptr) return;
+    if (tm_now.tm_hour < mr.window_start_hour || tm_now.tm_hour >= mr.window_end_hour) {
+        return;                       // 窗口外：即使 CMA 耗尽也不重启
     }
 
-    // 先停止心跳线程
+    // ---------- 3) 窗口内且低水位持续够久 → 重启（每天最多一次）----------
+    const int need_samples = std::max(1, mr.cma_persist_sec / 3);
+    if (cma_low_samples < need_samples) {
+        // 每 30s 打印一次进度，避免每 3s 刷屏
+        if (cma_low_samples % 10 == 0) {
+            LOG_WARN("[maintenance] in window, CMA free {} KB < {} MB ({}/{}s), watching...",
+                     cma_free_kb, mr.cma_threshold_mb,
+                     cma_low_samples * 3, mr.cma_persist_sec);
+        }
+        return;
+    }
+
+    char today[16] = {0};
+    std::strftime(today, sizeof(today), "%Y-%m-%d", &tm_now);
+
+    static const char* kStampPath = "./logs/maintenance_reboot_date";
+    char last[32] = {0};
+    if (FILE* f = std::fopen(kStampPath, "r")) {
+        if (std::fgets(last, sizeof(last), f)) {
+            last[std::strcspn(last, "\r\n")] = '\0';
+        }
+        std::fclose(f);
+    }
+    if (std::strcmp(last, today) == 0) return;  // 今天已执行过
+
+    // 先落日期戳再重启：重启后进程重新进入窗口时据此跳过，避免窗口内反复重启
+    ::mkdir("./logs", 0755);
+    if (FILE* f = std::fopen(kStampPath, "w")) {
+        std::fprintf(f, "%s\n", today);
+        std::fclose(f);
+    }
+    LOG_ERROR("[maintenance] CMA free {} KB < {} MB for {}s within window {:02d}:00-{:02d}:00, "
+              "rebooting to reclaim CMA",
+              cma_free_kb, mr.cma_threshold_mb, mr.cma_persist_sec,
+              mr.window_start_hour, mr.window_end_hour);
+    if (WatchdogManager::HardRebootNow("maintenance: CMA reclaim")) return;  // 不返回
+    // 被循环保护抑制：撤销日期戳，下一轮继续尝试
+    ::unlink(kStampPath);
+    cma_low_samples = 0;
+    LOG_ERROR("[maintenance] reboot suppressed by reboot loop guard, will retry after another {}s",
+              mr.cma_persist_sec);
+}
+
+void Application::Shutdown() {
+    // 1. 先停独立后台线程与看门狗（停止软恢复回调的触发源）
     heartbeat_running_.store(false);
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
     }
 
-    // 停止远程指令线程
     command_running_.store(false);
     if (command_thread_.joinable()) {
         command_thread_.join();
     }
 
-    // 先停止看门狗，避免退出过程中误触发复位
     watchdog_.Stop();
 
-    // 加锁保护，防止与 Watchdog 软恢复并发
-    std::lock_guard<std::mutex> lk(channels_mutex_);
-    for (size_t i = 0; i < pipelines_.size(); ++i) {
-        pipelines_[i]->Stop();
-        LOG_INFO("[{}] stopped", pipeline_names_[i]);
+    // 2. 先停采集/编码/发送线程：此时 detector_scheduler_ 仍存活，
+    //    采集线程访问 stream_active / det_queue 是安全的。
+    //    槽位可能为空（软恢复 Prepare/StartSources 失败后未重建），必须判空。
+    {
+        std::lock_guard<std::mutex> lk(channels_mutex_);
+        for (size_t i = 0; i < pipelines_.size(); ++i) {
+            if (!pipelines_[i]) continue;
+            pipelines_[i]->Stop();
+            if (i < pipeline_names_.size()) {
+                LOG_INFO("[{}] stopped", pipeline_names_[i]);
+            }
+        }
+        pipelines_.clear();
+        pipeline_names_.clear();
     }
-    pipelines_.clear();
-    pipeline_names_.clear();
+
+    // 3. 采集线程已全部退出，最后停止并销毁检测调度器
+    //    反序会在采集线程仍运行时释放 det_queue/stream_active → use-after-free
+    if (detector_scheduler_) {
+        detector_scheduler_->Stop();
+        detector_scheduler_.reset();
+    }
+
     LOG_INFO("Exited cleanly.");
     Logger::shutdown();
 }

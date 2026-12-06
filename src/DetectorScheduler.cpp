@@ -8,6 +8,11 @@
 
 #include <chrono>
 
+namespace {
+constexpr double kDvsIdleWarnSec   = 5.0;   // 检测队列连续无帧达到该秒数 → 告警
+constexpr double kDvsIdleRewarnSec = 30.0;  // 告警重复间隔，避免刷屏
+}
+
 DetectorScheduler::DetectorScheduler() {}
 
 DetectorScheduler::~DetectorScheduler() {
@@ -30,6 +35,7 @@ void DetectorScheduler::Start() {
         return;
     }
     running_ = true;
+    last_frame_ts_ = std::chrono::steady_clock::now();  // DVS 无输出计时起点
     thread_  = std::thread(&DetectorScheduler::Loop, this);
     LOG_INFO("DetectorScheduler: started mode={} (target_persist={}s, no_target_persist={}s)",
              mode_ == DetMode::RKNN ? "rknn" : "event_count",
@@ -53,8 +59,31 @@ void DetectorScheduler::Loop() {
         Frame frame;
         // 带超时 Pop,便于检查 running_
         if (!det_queue.Pop(frame, 500)) {
+            // 检测源(DVS)长时间无帧输出:告警便于排查(DVS 掉线/SDK 卡死/通道未启动)
+            // 门控行为不变,仅增加诊断信息;5s 触发,之后每 30s 重复一次避免刷屏
+            auto idle_now = std::chrono::steady_clock::now();
+            double idle_s = std::chrono::duration<double>(idle_now - last_frame_ts_).count();
+            if (idle_s >= kDvsIdleWarnSec) {
+                if (!dvs_idle_warned_ ||
+                    std::chrono::duration<double>(idle_now - last_idle_warn_ts_).count()
+                        >= kDvsIdleRewarnSec) {
+                    LOG_WARN("DetectorScheduler: DVS has no output for {:.1f}s "
+                             "(det_queue empty), stream={} - check DVS camera/SDK/USB",
+                             idle_s, stream_active.load() ? "ACTIVE" : "INACTIVE");
+                    dvs_idle_warned_  = true;
+                    last_idle_warn_ts_ = idle_now;
+                }
+            }
             continue;
         }
+        // 检测帧恢复：若之前报过"无输出"，记录恢复耗时
+        if (dvs_idle_warned_) {
+            double idle_s = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - last_frame_ts_).count();
+            LOG_INFO("DetectorScheduler: DVS output resumed after {:.1f}s idle", idle_s);
+            dvs_idle_warned_ = false;
+        }
+        last_frame_ts_ = std::chrono::steady_clock::now();
         if (frame.eos) break;
 
         // 检测:按模式选择判断逻辑

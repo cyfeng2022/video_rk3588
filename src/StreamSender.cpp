@@ -279,11 +279,15 @@ void StreamSender::SendLoop() {
         // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
         if (now - stat_last_ >= std::chrono::seconds(3)) {
-            double throughput = stat_bytes_ / 1024.0;  // KB/s
-            LOG_INFO("[{}] NET stats: {} pkts, send={}ms, {} KB/s{}",
+            // 统计窗口为 3s：KB/3s 才是原始量，Mbps 为折算码率
+            double elapsed_s = std::chrono::duration<double>(now - stat_last_).count();
+            if (elapsed_s <= 0.0) elapsed_s = 3.0;
+            double throughput = stat_bytes_ / 1024.0;                 // KB/3s
+            double mbps = stat_bytes_ * 8.0 / elapsed_s / 1000000.0;  // Mbps
+            LOG_INFO("[{}] NET stats: {} pkts, send={}ms, {} KB/3s ({:.2f} Mbps){}",
                      log_tag_, stat_packets_,
                      stat_send_us_ / 1000.0,
-                     throughput,
+                     throughput, mbps,
                      transport_ == Transport::UDP ? " [UDP]" : "");
             stat_send_us_ = 0;
             stat_packets_ = 0;

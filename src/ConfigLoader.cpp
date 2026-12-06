@@ -6,6 +6,8 @@
 
 #include <fstream>
 #include <cctype>
+#include <algorithm>
+#include <arpa/inet.h>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -42,6 +44,62 @@ static void ParseEventCount(const json& j, const char* key, size_t& out) {
     }
 }
 
+// 去除首尾空白
+static std::string TrimCopy(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+// 严格 IPv4 校验
+static bool IsValidIpv4(const std::string& ip) {
+    struct in_addr a{};
+    return ::inet_pton(AF_INET, ip.c_str(), &a) == 1;
+}
+
+// 读取字符串列表：支持 JSON 数组，也容错接受 "a,b,c" 单字符串
+static std::vector<std::string> GetStringArray(const json& j, const char* key) {
+    std::vector<std::string> out;
+    if (!j.contains(key)) return out;
+    const auto& v = j[key];
+    if (v.is_array()) {
+        for (const auto& it : v) {
+            if (it.is_string()) out.push_back(it.get<std::string>());
+        }
+        return out;
+    }
+    if (v.is_string()) {
+        const std::string s = v.get<std::string>();
+        size_t p = 0;
+        while (p <= s.size()) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) q = s.size();
+            out.push_back(s.substr(p, q - p));
+            if (q == s.size()) break;
+            p = q + 1;
+        }
+    }
+    return out;
+}
+
+// 归一化服务器列表：去空、校验 IPv4、保序去重
+static std::vector<std::string> NormalizeServerList(const std::vector<std::string>& in,
+                                                    const std::string& owner) {
+    std::vector<std::string> out;
+    for (const auto& raw : in) {
+        const std::string ip = TrimCopy(raw);
+        if (ip.empty()) continue;
+        if (!IsValidIpv4(ip)) {
+            std::fprintf(stderr, "[Config]   [%s] 非法服务器地址已忽略: %s\n",
+                         owner.c_str(), ip.c_str());
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), ip) == out.end()) out.push_back(ip);
+    }
+    return out;
+}
+
 bool ConfigLoader::Load(const std::string& path) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
@@ -57,6 +115,7 @@ bool ConfigLoader::Load(const std::string& path) {
         ParseWatchdog(j);
         ParseHeartbeat(j);
         ParseRemoteCommand(j);
+        ParseMaintenanceReboot(j);
         ParseDetection(j);
         ParseNetwork(j);
 
@@ -108,9 +167,14 @@ bool ConfigLoader::Validate(std::string& err) const {
             return false;
         }
         // 网络配置必填
-        if (ch.network.server_ip.empty()) {
-            err = prefix + ": network.server_ip is empty";
+        if (ch.network.servers.empty()) {
+            err = prefix + ": network.servers is empty (set network.servers or network.server_ip)";
             return false;
+        }
+        if (ch.network.servers.size() > 1 && ch.network.backend != "gst") {
+            std::fprintf(stderr,
+                "[Config]   [%s] WARN: %zu 个推流目标但 backend=%s，仅第一个目标生效（多目标需 backend=gst）\n",
+                ch.name.c_str(), ch.network.servers.size(), ch.network.backend.c_str());
         }
         if (ch.network.server_port == 0) {
             err = prefix + ": network.server_port is 0 (set server_port or add top-level network.port_base for derivation)";
@@ -134,6 +198,24 @@ bool ConfigLoader::Validate(std::string& err) const {
         err = "remote_command.port must be > 0 when remote_command is enabled";
         return false;
     }
+    // 维保重启配置校验（如启用）
+    if (config_.maintenance_reboot.enabled) {
+        const auto& mr = config_.maintenance_reboot;
+        if (mr.cma_threshold_mb <= 0) {
+            err = "maintenance_reboot.cma_threshold_mb must be > 0";
+            return false;
+        }
+        if (mr.cma_persist_sec < 3) {
+            err = "maintenance_reboot.cma_persist_sec must be >= 3";
+            return false;
+        }
+        if (mr.window_start_hour < 0 || mr.window_start_hour > 23 ||
+            mr.window_end_hour   < 0 || mr.window_end_hour   > 24 ||
+            mr.window_start_hour >= mr.window_end_hour) {
+            err = "maintenance_reboot window invalid (require 0<=start<end<=24)";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -155,12 +237,26 @@ void ConfigLoader::PrintSummary() const {
             w = ch.v4l2.width; h = ch.v4l2.height; fps = ch.v4l2.fps;
             dev_or_mode = "dev=" + ch.v4l2.device;
         }
+        std::string dest;
+        for (size_t k = 0; k < ch.network.servers.size(); ++k) {
+            if (k) dest += ",";
+            dest += ch.network.servers[k];
+        }
         std::fprintf(stderr, "[Config]   [%s] type=%s enabled=%d %dx%d@%dfps %s "
-                             "server=%s:%d bitrate=%d gop=%d\n",
+                             "servers=[%s]:%d bitrate=%d gop=%d\n",
                      ch.name.c_str(), ch.type.c_str(), (int)ch.enabled,
                      w, h, fps, dev_or_mode.c_str(),
-                     ch.network.server_ip.c_str(), ch.network.server_port,
+                     dest.c_str(), ch.network.server_port,
                      ch.encoder.bitrate, ch.encoder.gop);
+    }
+    // 维保重启摘要（关闭时只打印一行 disabled，便于确认开关状态）
+    const auto& mr = config_.maintenance_reboot;
+    if (!mr.enabled) {
+        std::fprintf(stderr, "[Config] maintenance_reboot=disabled\n");
+    } else {
+        std::fprintf(stderr, "[Config] maintenance_reboot=on (CMA<%dMB for %ds, window %02d:00-%02d:00)\n",
+                     mr.cma_threshold_mb, mr.cma_persist_sec,
+                     mr.window_start_hour, mr.window_end_hour);
     }
 }
 
@@ -234,11 +330,18 @@ void ConfigLoader::ParseChannels(const json& j) {
         if (item.contains("network")) {
             auto& v = item["network"];
             GetVal(v, "server_ip",   ch.network.server_ip);
+            GetVal(v, "server_ip2",  ch.network.server_ip2);
+            ch.network.servers = GetStringArray(v, "servers");
             GetVal(v, "server_port", ch.network.server_port);
             GetVal(v, "port_offset", ch.network.port_offset);
             GetVal(v, "transport",   ch.network.transport);
             GetVal(v, "backend",     ch.network.backend);
         }
+
+        // 队列深度（通道级，可选；缺省 10）
+        GetVal(item, "queue_cap", ch.queue_cap);
+        if (ch.queue_cap < 2)  ch.queue_cap = 2;    // 太小会反压采集线程导致丢帧
+        if (ch.queue_cap > 30) ch.queue_cap = 30;
 
         if (item.contains("reconnect")) {
             auto& v = item["reconnect"];
@@ -281,6 +384,16 @@ void ConfigLoader::ParseRemoteCommand(const json& j) {
     GetVal(v, "token",   config_.remote_command.token);
 }
 
+void ConfigLoader::ParseMaintenanceReboot(const json& j) {
+    if (!j.contains("maintenance_reboot")) return;
+    auto& v = j["maintenance_reboot"];
+    GetVal(v, "enabled",          config_.maintenance_reboot.enabled);
+    GetVal(v, "cma_threshold_mb", config_.maintenance_reboot.cma_threshold_mb);
+    GetVal(v, "cma_persist_sec",  config_.maintenance_reboot.cma_persist_sec);
+    GetVal(v, "window_start_hour", config_.maintenance_reboot.window_start_hour);
+    GetVal(v, "window_end_hour",   config_.maintenance_reboot.window_end_hour);
+}
+
 void ConfigLoader::ParseDetection(const json& j) {
     if (!j.contains("detection")) return;
     auto& v = j["detection"];
@@ -298,6 +411,8 @@ void ConfigLoader::ParseNetwork(const json& j) {
     if (!j.contains("network")) return;
     auto& v = j["network"];
     GetVal(v, "server_ip",   config_.network.server_ip);
+    GetVal(v, "server_ip2",  config_.network.server_ip2);
+    config_.network.servers = GetStringArray(v, "servers");
     GetVal(v, "port_base",   config_.network.port_base);
     GetVal(v, "port_stride", config_.network.port_stride);
     GetVal(v, "transport",   config_.network.transport);
@@ -328,17 +443,50 @@ static int ExtractDeviceIndex(const std::string& device_id) {
 //     SN0001: DVS(offset=0)→6000, USB(offset=1)→6001
 //     SN0002: DVS→6002, USB→6003
 void ConfigLoader::DerivePorts() {
-    if (config_.network.port_base <= 0) return;  // 顶层未配置 port_base,不派生
-
-    int dev_idx = ExtractDeviceIndex(config_.heartbeat.device_id);
-    int base_offset = (dev_idx > 0) ? (dev_idx - 1) : 0;
+    // ---- 1) 服务器目标归一化（与 port_base 无关，必须始终执行）----
+    //   优先级: 通道 network.servers > 顶层 network.servers > [server_ip, server_ip2]
+    {
+        std::vector<std::string> top = config_.network.servers;
+        if (top.empty()) {
+            top.push_back(config_.network.server_ip);
+            top.push_back(config_.network.server_ip2);
+        }
+        config_.network.servers = NormalizeServerList(top, "top-level");
+        if (!config_.network.servers.empty())
+            config_.network.server_ip = config_.network.servers.front();
+    }
 
     for (auto& ch : config_.channels) {
-        // server_ip 继承
+        // server_ip 继承（未显式配置时）
         if (ch.network.server_ip.empty() || ch.network.server_ip == "192.168.1.100") {
             if (!config_.network.server_ip.empty())
                 ch.network.server_ip = config_.network.server_ip;
         }
+        // server_ip2 继承（空=未配置；与主服务器相同则忽略，避免重复发包）
+        if (ch.network.server_ip2.empty() && !config_.network.server_ip2.empty())
+            ch.network.server_ip2 = config_.network.server_ip2;
+        if (!ch.network.server_ip2.empty() && ch.network.server_ip2 == ch.network.server_ip) {
+            std::fprintf(stderr, "[Config]   [%s] server_ip2 与 server_ip 相同，已忽略\n",
+                         ch.name.c_str());
+            ch.network.server_ip2.clear();
+        }
+
+        // 目标列表归一化
+        std::vector<std::string> list = ch.network.servers;
+        if (list.empty()) {
+            if (!config_.network.servers.empty()) {
+                list = config_.network.servers;
+            } else {
+                list.push_back(ch.network.server_ip);
+                list.push_back(ch.network.server_ip2);
+            }
+        }
+        ch.network.servers = NormalizeServerList(list, ch.name);
+        if (!ch.network.servers.empty()) {
+            ch.network.server_ip  = ch.network.servers.front();
+            ch.network.server_ip2 = (ch.network.servers.size() > 1) ? ch.network.servers[1] : "";
+        }
+
         // transport 继承
         if (ch.network.transport == "tcp" && !config_.network.transport.empty()) {
             ch.network.transport = config_.network.transport;
@@ -347,24 +495,38 @@ void ConfigLoader::DerivePorts() {
         if (ch.network.backend == "socket" && !config_.network.backend.empty()) {
             ch.network.backend = config_.network.backend;
         }
-        // server_port 派生（仅在未显式设置时）
-        if (ch.network.server_port == 0) {
-            ch.network.server_port = config_.network.port_base
-                                   + config_.network.port_stride * base_offset
-                                   + ch.network.port_offset;
-        }
     }
 
-    std::fprintf(stderr, "[Config] device_id=%s (index=%d), port_base=%d, stride=%d → "
-                         "derived ports per channel:\n",
-                 config_.heartbeat.device_id.c_str(), dev_idx,
-                 config_.network.port_base, config_.network.port_stride);
+    // ---- 2) 端口派生（顶层未配置 port_base 时跳过）----
+    int dev_idx = ExtractDeviceIndex(config_.heartbeat.device_id);
+    int base_offset = (dev_idx > 0) ? (dev_idx - 1) : 0;
+
+    if (config_.network.port_base > 0) {
+        for (auto& ch : config_.channels) {
+            // server_port 派生（仅在未显式设置时）
+            if (ch.network.server_port == 0) {
+                ch.network.server_port = config_.network.port_base
+                                       + config_.network.port_stride * base_offset
+                                       + ch.network.port_offset;
+            }
+        }
+        std::fprintf(stderr, "[Config] device_id=%s (index=%d), port_base=%d, stride=%d → "
+                             "derived ports per channel:\n",
+                     config_.heartbeat.device_id.c_str(), dev_idx,
+                     config_.network.port_base, config_.network.port_stride);
+    } else {
+        std::fprintf(stderr, "[Config] port_base 未配置（端口需通道内显式指定），目标列表:\n");
+    }
+
     for (const auto& ch : config_.channels) {
-        std::fprintf(stderr, "[Config]   [%s] server=%s:%d (offset=%d)\n",
-                     ch.name.c_str(),
-                     ch.network.server_ip.c_str(),
-                     ch.network.server_port,
-                     ch.network.port_offset);
+        std::string dest;
+        for (size_t i = 0; i < ch.network.servers.size(); ++i) {
+            if (i) dest += ", ";
+            dest += ch.network.servers[i] + ":" + std::to_string(ch.network.server_port);
+        }
+        std::fprintf(stderr, "[Config]   [%s] %zu 目标: %s (offset=%d)\n",
+                     ch.name.c_str(), ch.network.servers.size(),
+                     dest.c_str(), ch.network.port_offset);
     }
 }
 
@@ -384,8 +546,12 @@ PipelineConfig BuildPipelineConfig(const ChannelConfig& ch) {
     cfg.qp_init     = ch.encoder.qp_init;
     cfg.low_latency = ch.encoder.low_latency;
 
-    // rc_mode: "cbr" → 0, "vbr" → 1
-    cfg.rc_mode = (ch.encoder.rc_mode == "vbr") ? 1 : 0;
+    // rc_mode 直接对应 MppEncRcMode（rk_venc_rc.h）：0=VBR, 1=CBR, 2=FIXQP, 3=AVBR
+    // 注意 CBR 是 1 不是 0，写反会让配置里的 "cbr" 实际跑成 VBR
+    if (ch.encoder.rc_mode == "cbr")        cfg.rc_mode = 1;
+    else if (ch.encoder.rc_mode == "fixqp") cfg.rc_mode = 2;  // 固定 QP，码率随内容浮动
+    else if (ch.encoder.rc_mode == "avbr")  cfg.rc_mode = 3;  // 按帧内运动量自适应目标码率
+    else                                    cfg.rc_mode = 0;  // vbr
 
     // profile: "baseline"→66, "main"→77, "high"→100
     if (ch.encoder.profile == "baseline")      cfg.profile = 66;
@@ -397,6 +563,8 @@ PipelineConfig BuildPipelineConfig(const ChannelConfig& ch) {
 
     // 网络
     cfg.server_ip   = ch.network.server_ip;
+    cfg.server_ip2  = ch.network.server_ip2;
+    cfg.servers     = ch.network.servers;
     cfg.server_port = ch.network.server_port;
     cfg.transport   = (ch.network.transport == "udp") ? Transport::UDP : Transport::TCP;
     cfg.backend    = ch.network.backend;
@@ -428,6 +596,9 @@ PipelineConfig BuildPipelineConfig(const ChannelConfig& ch) {
         cfg.cap_fps     = ch.v4l2.fps;
         cfg.cap_format  = ParseFormat(ch.v4l2.format);
     }
+
+    // 队列深度（同时决定 RGA 输出池大小与三个阻塞队列容量）
+    cfg.queue_cap = ch.queue_cap;
 
     return cfg;
 }

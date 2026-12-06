@@ -49,6 +49,8 @@ public:
     void Stop() override;
     const FrameInfo& GetFrameInfo() const override { return info_; }
     void SetWatchdogFeed(std::function<void()> cb) override { watchdog_feed_ = std::move(cb); }
+    // 推流门控：检测门控关闭时跳过 Push，但相机仍持续 DQBUF→QBUF 保持活跃
+    void SetStreamGate(std::atomic<bool>* gate) override { stream_gate_ = gate; }
 
     // === 错误监控接口 ===
     // 检查是否有 QBUF 错误（任一 buffer 的连续失败超过阈值）
@@ -167,8 +169,18 @@ private:
 
     // 性能统计
     uint64_t                stat_dqbuf_us_ = 0;
-    uint64_t                stat_frames_ = 0;
+    uint64_t                stat_frames_ = 0;   // 3s 窗口采集帧数
+    uint64_t                stat_pub_    = 0;   // 3s 窗口实际下发帧数（抽帧后）
     std::chrono::steady_clock::time_point stat_last_;
+
+    // 输出帧率限制：源帧率高于目标帧率时按时间累积抽帧。
+    // 实测源帧率与配置目标一致（如都 50fps）时完全不启用，保持每帧下发。
+    std::chrono::steady_clock::time_point fps_win_ts_{};      // 源帧率测量窗口起点
+    std::chrono::steady_clock::time_point fps_pace_ts_{};     // 抽帧节拍上一帧时刻
+    uint32_t                            fps_win_count_ = 0;   // 窗口内采集帧数
+    int                                 src_fps_measured_ = 0;// 实测源帧率
+    bool                                fps_limit_on_ = false;// 是否启用抽帧
+    double                              fps_accum_ = 0.0;     // 抽帧累积量
     std::string             log_tag_ = "V4L2";
 
     // 帧诊断（移植自 v4l_capture.cpp）
@@ -183,6 +195,7 @@ private:
     uint64_t                stat_error_flag_   = 0;  // V4L2_BUF_FLAG_ERROR 帧累计
 
     std::function<void()>   watchdog_feed_;
+    std::atomic<bool>*      stream_gate_ = nullptr;   // 推流门控(可选): null 时始终 Push
 };
 
 #endif // VIDEO_PIPELINE_VIDEO_CAPTURE_H

@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <chrono>
 
 // 检测模式
 enum class DetMode {
@@ -90,6 +91,11 @@ private:
 
     std::thread         thread_;
     std::atomic<bool>   running_{false};
+
+    // DVS 无输出告警：检测队列长时间无帧（DVS 掉线/SDK 卡死/通道未启动）时提示排查
+    std::chrono::steady_clock::time_point last_frame_ts_{};    // 最近一次收到检测帧的时刻
+    std::chrono::steady_clock::time_point last_idle_warn_ts_{};// 上一次告警时刻（限频用）
+    bool                dvs_idle_warned_ = false;              // 当前是否处于"已告警"状态
 };
 
 #endif // VIDEO_PIPELINE_DETECTOR_SCHEDULER_H

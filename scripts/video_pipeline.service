@@ -1,37 +1,58 @@
+
 [Unit]
-Description=Video Pipeline Service (RK3588)
-Documentation=file:///opt/video_pipeline/DEPLOYMENT.md
+Description=video_pipeline Service
 After=network-online.target
 Wants=network-online.target
+# 放宽重启上限：相机枚举失败 / USB 挂死需要多次重试才能恢复
+# （软重启无法复位 USB 固件，只有断电或端口复位才行）。
+# 原 60s/3次 会让服务过早进入 failed 而停止自动恢复，日志里 7 分钟、
+# 4 分钟的空档就是这么来的——本可自动重试，却被迫人工介入。
+# 改为 5 分钟内最多 12 次，给硬件足够恢复窗口；真正的死循环仍会被限制。
+StartLimitIntervalSec=300
+StartLimitBurst=12
 
 [Service]
 Type=simple
+User=root
+WorkingDirectory=/home/firefly/dvsense/video_pipeline/build
 
-# 工作目录
-WorkingDirectory=/opt/video_pipeline
+# ===== 1. 时间同步：RK3588 无 RTC，断电后时间丢失，启动前自动从服务器校时 =====
+# 1) 从 config.json 读 server_ip，幂等写入 timesyncd.conf 并重启 timesyncd；
+#    已配置相同 IP 则跳过，避免 Restart=always 时反复重启 timesyncd；同时统一时区
+ExecStartPre=-/bin/sh -c 'cfg=/home/firefly/dvsense/video_pipeline/build/config.json; ip=$$(/usr/bin/jq -r "[.. | objects | .server_ip? // empty] | .[0] // empty" "$$cfg" 2>/dev/null); [ -n "$$ip" ] || ip=$$(grep -m1 -oE "[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+" "$$cfg" 2>/dev/null); if [ -n "$$ip" ] && ! grep -q "^NTP=$$ip" /etc/systemd/timesyncd.conf 2>/dev/null; then grep -qF "[Time]" /etc/systemd/timesyncd.conf || echo "[Time]" >> /etc/systemd/timesyncd.conf; sed -i "/^NTP=/d" /etc/systemd/timesyncd.conf; echo "NTP=$$ip" >> /etc/systemd/timesyncd.conf; systemctl restart systemd-timesyncd; fi; timedatectl set-timezone Asia/Shanghai 2>/dev/null; true'
+# 2) 等待首次 NTP 同步完成（最多 10 秒）；服务器不可达则超时放行，不阻塞启动
+ExecStartPre=-/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do [ -f /run/systemd/timesync/synchronized ] && break; sleep 1; done'
 
-# 启动命令（通过 run.sh 设置环境变量后启动）
-ExecStart=/opt/video_pipeline/run.sh -c /opt/video_pipeline/config.json
+# ===== 2. 等待相机枚举就绪（避免开机时序导致 open ENOENT / No camera found）=====
+# 从 config.json 读取启用通道的 V4L2 设备路径和 DVS 的 VID:PID，等待它们出现
+# （最多 30 秒）。超时后放行，交由应用层 Prepare 失败 + service 重启兜底；
+# 这样在设备只是"枚举慢"时不会白白失败一轮。需 jq；缺 jq 时自动跳过该等待。
+ExecStartPre=-/bin/sh -c 'cfg=/home/firefly/dvsense/video_pipeline/build/config.json; dev=$$(/usr/bin/jq -r ".channels[] | select(.enabled==true and .type==\"v4l2\") | .v4l2.device" "$$cfg" 2>/dev/null | head -1); dvid=$$(/usr/bin/jq -r ".channels[] | select(.enabled==true and .type==\"dvs\") | .dvs.vid" "$$cfg" 2>/dev/null | head -1); dpid=$$(/usr/bin/jq -r ".channels[] | select(.enabled==true and .type==\"dvs\") | .dvs.pid" "$$cfg" 2>/dev/null | head -1); for i in $$(seq 1 30); do ready=1; [ -n "$$dev" ] && [ "$$dev" != "null" ] && [ ! -e "$$dev" ] && ready=0; if [ -n "$$dvid" ] && [ "$$dvid" != "null" ] && [ -n "$$dpid" ] && [ "$$dpid" != "null" ]; then lsusb -d "$$dvid:$$dpid" >/dev/null 2>&1 || ready=0; fi; [ "$$ready" -eq 1 ] && break; sleep 1; done; true'
 
-# 优雅停止：发送 SIGINT，15秒后强杀
-KillSignal=SIGINT
-TimeoutStopSec=15
+# ===== 3.（可选，默认关闭）尝试复位挂死的 USB 设备 =====
+# 日志显示软重启无法恢复 USB 固件 hang，只有断电才行。unbind/bind 通常只能
+# 软复位，不一定有效；真正的端口断电需要 uhubctl 或 /sys 控制 port power，
+# 且与板卡 USB 拓扑强相关。确认无误后再启用，避免误复位其它设备。
+# ExecStartPre=-/bin/sh -c 'echo "USB reset placeholder" >/dev/null; true'
 
-# 崩溃后自动重启：5秒后重试，无限次
+# ===== 4. 主程序 =====
+ExecStart=/home/firefly/dvsense/video_pipeline/build/video_pipeline
+
+# ===== 5. 日志：stdout/stderr 落文件，由 logrotate 按大小循环覆盖 =====
+# 业务日志由 spdlog 写 logs/video_streamer.log（50MB×5 自带轮转；config.json 已将
+# enable_console 设为 false，避免同一份日志双写到 stdout）。stdout/stderr 里的配置
+# 摘要、崩溃栈、断言追加到 logs/service.log，再由 logrotate 按 20M 轮转、保留 5 份、
+# 循环覆盖（见 scripts/video_pipeline.logrotate）。
+# 注意：systemd 一直持有 service.log 的文件句柄，logrotate 必须用 copytruncate；
+#       append: 模式需 systemd>=240，板子版本较旧则把 append 改成 file（每次启动覆盖）。
+StandardOutput=append:/home/firefly/dvsense/video_pipeline/build/logs/service.log
+StandardError=append:/home/firefly/dvsense/video_pipeline/build/logs/service.log
+
 Restart=always
-RestartSec=5
-StartLimitInterval=0
+RestartSec=10
 
-# 标准输出/错误写入日志文件
-StandardOutput=append:/opt/video_pipeline/logs/stdout.log
-StandardError=append:/opt/video_pipeline/logs/stdout.log
-
-# 限制：避免资源泄漏导致系统卡死
-LimitMEMLOCK=infinity
-
-# 以 firefly 用户运行
-User=firefly
-Group=firefly
+# 降低被 OOM killer 误杀的概率（推流进程是核心服务）
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target

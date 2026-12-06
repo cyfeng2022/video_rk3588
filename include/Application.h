@@ -57,6 +57,10 @@ private:
     // --- 远程指令：UDP 接收服务器指令（reboot 等），与心跳对称 ---
     void CommandLoop();
 
+    // --- 维保重启：CMA 兜底 + 每日低峰窗口，触发整机 reboot ---
+    // 采样周期固定 3s；cma_low_samples 为连续低于阈值的采样次数（由调用方维护）
+    void CheckMaintenanceReboot(int64_t cma_free_kb, int& cma_low_samples);
+
     // --- 辅助 ---
     void PrintUsage(const char* prog);
     static void SignalHandler(int);

@@ -9,6 +9,7 @@
  * 仅增加一次 memcpy，保证 RGA 转换总能成功。
  */
 #include "RGAConverter.h"
+#include "DmaHeap.h"
 #include "Logger.h"
 
 #include <fcntl.h>
@@ -50,29 +51,9 @@ int RGAConverter::ToRgaFormat(PixelFmt fmt) {
     }
 }
 
-// 通过 /dev/dma_heap 分配 dma-buf（CMA 连续内存，适合 RGA/MPP）
+// 通过 /dev/dma_heap 分配 dma-buf，与 DmaHeap 共用 cma → linux,cma → system 回退顺序
 int RGAConverter::AllocDmaBuf(size_t size) {
-    int heap_fd = ::open("/dev/dma_heap/linux,cma", O_RDWR);
-    if (heap_fd < 0) {
-        // 回退到 system heap
-        heap_fd = ::open("/dev/dma_heap/system", O_RDWR);
-        if (heap_fd < 0) {
-            LOG_ERROR("open dma_heap failed: {}", strerror(errno));
-            return -1;
-        }
-    }
-
-    struct dma_heap_allocation_data alloc{};
-    alloc.len = size;
-    alloc.fd_flags = O_CLOEXEC | O_RDWR;
-
-    if (::ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
-        LOG_ERROR("DMA_HEAP_IOCTL_ALLOC failed: {}", strerror(errno));
-        ::close(heap_fd);
-        return -1;
-    }
-    ::close(heap_fd);
-    return alloc.fd;
+    return AllocDmaBufAuto(size);
 }
 
 bool RGAConverter::Init(const FrameInfo& out_info, int pool_size) {
@@ -213,24 +194,36 @@ void RGAConverter::ConvertLoop() {
             }
 
             if (fallback_fd_ >= 0 && fallback_ptr_ != nullptr) {
-                // 失效 CPU 缓存后，从 V4L2 mmap 地址拷贝到 CMA fallback buffer
-                if (in_frame.buf->ptr != nullptr) {
-                    ::msync(in_frame.buf->ptr, in_frame.buf->size, MS_INVALIDATE);
-                }
+                // 先确定一个有效源地址（mmap ptr 或临时映射 fd），只拷贝一次。
+                // 旧实现在 ptr==nullptr 时先对 nullptr 做 memcpy（UB），再重复拷贝一次。
                 size_t copy_size = std::min(in_frame.buf->size, fallback_size_);
-                std::memcpy(fallback_ptr_, in_frame.buf->ptr ? in_frame.buf->ptr : nullptr, copy_size);
-                if (in_frame.buf->ptr == nullptr) {
-                    // CMA buffer 没有 ptr，需要 mmap fd 读取
-                    void* src_ptr = ::mmap(nullptr, in_frame.buf->size, PROT_READ,
-                                           MAP_SHARED, in_frame.buf->fd, 0);
-                    if (src_ptr != MAP_FAILED) {
-                        std::memcpy(fallback_ptr_, src_ptr, copy_size);
-                        ::munmap(src_ptr, in_frame.buf->size);
+                const void* src_ptr = in_frame.buf->ptr;
+                void* tmp_map = nullptr;
+
+                if (src_ptr != nullptr) {
+                    // V4L2 mmap 地址：失效 CPU 缓存后直接读
+                    ::msync(in_frame.buf->ptr, in_frame.buf->size, MS_INVALIDATE);
+                } else {
+                    // CMA buffer 无 mmap 地址：临时映射 fd 读取
+                    tmp_map = ::mmap(nullptr, in_frame.buf->size, PROT_READ,
+                                     MAP_SHARED, in_frame.buf->fd, 0);
+                    if (tmp_map != MAP_FAILED) {
+                        src_ptr = tmp_map;
+                    } else {
+                        tmp_map = nullptr;
                     }
                 }
-                src_fd = fallback_fd_;
-                src_handle = importbuffer_fd(src_fd, &src_param);
-                used_fallback = true;
+
+                if (src_ptr != nullptr) {
+                    std::memcpy(fallback_ptr_, src_ptr, copy_size);
+                    src_fd = fallback_fd_;
+                    src_handle = importbuffer_fd(src_fd, &src_param);
+                    used_fallback = true;
+                } else {
+                    LOG_ERROR("fallback memcpy: no valid source address (fd={})",
+                              in_frame.buf->fd);
+                }
+                if (tmp_map) ::munmap(tmp_map, in_frame.buf->size);
             }
 
             if (src_handle == 0) {
@@ -299,8 +292,10 @@ void RGAConverter::ConvertLoop() {
         // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
         if (now - stat_last_ >= std::chrono::seconds(3)) {
-            LOG_INFO("[{}] RGA stats: {} fps, convert={}ms (avg={}us/frame){}",
-                     log_tag_, stat_frames,
+            double elapsed_s = std::chrono::duration<double>(now - stat_last_).count();
+            if (elapsed_s <= 0.0) elapsed_s = 3.0;
+            LOG_INFO("[{}] RGA stats: {:.1f} fps, convert={}ms (avg={}us/frame){}",
+                     log_tag_, stat_frames / elapsed_s,
                      stat_convert_us / 1000.0,
                      stat_frames > 0 ? stat_convert_us / stat_frames : 0,
                      used_fallback ? " [fallback]" : "");

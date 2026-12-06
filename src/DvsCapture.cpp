@@ -415,10 +415,14 @@ void DefaultBgrRenderer::Accumulate(const DvsEvent* events, size_t count) {
                 acc[idx] = ev->polarity ? 127 : -127;
             } else {
                 // 累积模式：delta = ±32
-                int8_t delta = ev->polarity ? 32 : -32;
-                int8_t val = acc[idx] + delta;
-                // clamp 到 [-127, 127]
-                acc[idx] = (val > 127) ? 127 : ((val < -127) ? -127 : val);
+                // 用 int 计算：int8_t 累加到 96 再加 32 会溢出回绕成负数，
+                // 导致 clamp 失效并把像素极性翻转
+                int delta = (int)ev->polarity * 64 - 32;  // 0→-32，1→32
+                int val = acc[idx] + delta;
+                // clamp 到 [-127, 127]；ARM64 上编译为 CSEL，无分支
+                val = (val > 127) ? 127 : val;
+                val = (val < -127) ? -127 : val;
+                acc[idx] = (int8_t)val;
             }
         }
         ++ev;
@@ -492,10 +496,13 @@ void DefaultBgrRenderer::Render(void* dst) {
 }
 
 void DefaultBgrRenderer::Reset() {
-    // 完全清空累积器，确保每帧独立，无跨帧残影
-    // 视频编码管线要求每帧是完整的图像，不应有拖影/衰减
-    // 若需可视化拖影效果，应在接收端后处理实现
-    std::memset(accum_.data(), 0, accum_.size() * sizeof(int8_t));
+    // 只清上一帧真正写过的行：未脏行始终为 0，无需清空整个累积器
+    // 高事件率时整帧都脏，开销与全量清空相当；低事件率时大幅减少写入
+    if (dirty_max_y_ >= dirty_min_y_) {
+        size_t off = (size_t)dirty_min_y_ * (size_t)w_;
+        size_t len = (size_t)(dirty_max_y_ - dirty_min_y_ + 1) * (size_t)w_;
+        std::memset(accum_.data() + off, 0, len);
+    }
     dirty_min_y_ = 0x7FFFFFFF;
     dirty_max_y_ = -1;
 }
@@ -584,17 +591,17 @@ size_t DvsCapture::ApplyTransform(DvsEvent* events, size_t count) {
     const int ow = transform_.out_w, oh = transform_.out_h;
     size_t valid = 0;
     for (size_t i = 0; i < count; ++i) {
-        double x = events[i].x;
-        double y = events[i].y;
-        double w = m[2][0]*x + m[2][1]*y + m[2][2];
-        if (w <= 0.0) continue;  // 退化，丢弃
-        double nx = (m[0][0]*x + m[0][1]*y + m[0][2]) / w;
-        double ny = (m[1][0]*x + m[1][1]*y + m[1][2]) / w;
-        int ix = (int)std::lround(nx);
-        int iy = (int)std::lround(ny);
-        if (ix < 0 || ix >= ow || iy < 0 || iy >= oh) continue;  // 越界丢弃
-        events[valid].x = (uint16_t)ix;
-        events[valid].y = (uint16_t)iy;
+        const double x = events[i].x;
+        const double y = events[i].y;
+        const double w = m[2][0]*x + m[2][1]*y + m[2][2];
+        if (!(w > 0.0)) continue;  // 退化/NaN，丢弃
+        const double inv_w = 1.0 / w;  // 只除一次，nx/ny 复用倒数
+        const double nx = (m[0][0]*x + m[0][1]*y + m[0][2]) * inv_w;
+        const double ny = (m[1][0]*x + m[1][1]*y + m[1][2]) * inv_w;
+        // 先做浮点范围判断（同时排除 NaN/Inf），再取整，避免 lround 溢出 UB
+        if (!(nx > -0.5 && nx < ow - 0.5 && ny > -0.5 && ny < oh - 0.5)) continue;
+        events[valid].x = (uint16_t)std::lround(nx);
+        events[valid].y = (uint16_t)std::lround(ny);
         events[valid].polarity = events[i].polarity;
         events[valid].timestamp = events[i].timestamp;
         ++valid;
@@ -642,12 +649,22 @@ bool DvsCapture::Open() {
 
     // 3. 初始化事件渲染器
     if (!renderer_) {
-        renderer_ = std::make_unique<DefaultBgrRenderer>();
+        // 双累积器：采集线程累积到 active 槽，渲染线程渲染冻结槽
+        renderers_[0] = std::make_unique<DefaultBgrRenderer>();
+        renderers_[1] = std::make_unique<DefaultBgrRenderer>();
+        double_buffer_ = true;
+    } else {
+        // 注入的自定义渲染器无法复制实例，退回单线程渲染路径
+        renderers_[0] = std::move(renderer_);
+        double_buffer_ = false;
+        LOG_INFO("[{}] custom renderer injected, double-buffer disabled", log_tag_);
     }
-    // 应用配色模式与亮度（仅 BGR888 生效；NV12 为单亮度通道恒为灰度）
-    renderer_->SetRenderMode(cfg_.render_mode);
-    renderer_->SetBrightness(cfg_.render_brightness);
-    renderer_->Init(info_.stride_w, info_.stride_h, cfg_.out_format);
+    for (int i = 0; i < (double_buffer_ ? 2 : 1); ++i) {
+        // 应用配色模式与亮度（仅 BGR888 生效；NV12 为单亮度通道恒为灰度）
+        renderers_[i]->SetRenderMode(cfg_.render_mode);
+        renderers_[i]->SetBrightness(cfg_.render_brightness);
+        renderers_[i]->Init(info_.stride_w, info_.stride_h, cfg_.out_format);
+    }
 
     // 4. 预分配 dma-buf 池（mmap 到用户空间，供 CPU 渲染写入）
     size_t buf_size = FrameSize(info_);
@@ -665,9 +682,6 @@ bool DvsCapture::Open() {
         releasers_[i]->fd = pool_[i].buf->fd;
         releasers_[i]->alive.store(true, std::memory_order_release);
     }
-
-    // 5. 分配事件缓冲区
-    event_buf_ = std::make_unique<DvsEvent[]>(cfg_.event_batch);
 
     LOG_INFO("DVS capture opened: {}x{} -> {}, pool={}",
              sens_w, sens_h,
@@ -713,13 +727,27 @@ void DvsCapture::ReleaseBuffer(int fd) {
 bool DvsCapture::Start(BlockingQueue<Frame>* out_queue) {
     out_queue_ = out_queue;
     running_ = true;
+    downstream_stopped_.store(false, std::memory_order_release);
+    if (double_buffer_) {
+        render_stop_ = false;
+        slot_free_[0] = slot_free_[1] = true;
+        render_thread_ = std::thread(&DvsCapture::RenderLoop, this);
+    }
     thread_ = std::thread(&DvsCapture::CaptureLoop, this);
     return true;
 }
 
 void DvsCapture::Stop() {
     if (!running_.exchange(false)) return;
+    // 唤醒可能正等待空闲渲染槽的采集线程
+    { std::lock_guard<std::mutex> lk(render_mtx_); }
+    render_free_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (render_thread_.joinable()) {
+        { std::lock_guard<std::mutex> lk(render_mtx_); render_stop_ = true; }
+        render_cv_.notify_all();
+        render_thread_.join();
+    }
     // 先让 releasers 失效，避免后续 DmaBuffer 析构访问已释放的 this
     {
         std::lock_guard<std::mutex> lk(pool_mtx_);
@@ -745,11 +773,13 @@ void DvsCapture::CaptureLoop() {
     // 各环节耗时统计（微秒）
     uint64_t t_poll = 0, t_render = 0, t_sync = 0;
 
-    while (running_) {
+    while (running_ && !downstream_stopped_.load(std::memory_order_acquire)) {
         // 0. 每帧开始前重置累积器
         //    关键修复：Reset() 前置到帧开始，确保每帧独立
         //    即使上一帧因 buffer 耗尽被跳过，累积器也不会残留事件
-        renderer_->Reset();
+        //    双缓冲模式下 active 槽已由渲染线程 Reset，此行是幂等操作
+        IEventRenderer* active = (double_buffer_ ? renderers_[active_slot_] : renderers_[0]).get();
+        active->Reset();
 
         // 1. 持续轮询事件并累积，直到本帧时间窗结束
         auto t0 = std::chrono::steady_clock::now();
@@ -758,18 +788,21 @@ void DvsCapture::CaptureLoop() {
         }
         auto deadline = next_frame;
         bool frame_has_events = false;
-        while (std::chrono::steady_clock::now() < deadline && running_) {
-            size_t n = sdk_->PollEvents(event_buf_.get(), cfg_.event_batch);
-            if (n > 0) {
+        while (std::chrono::steady_clock::now() < deadline && running_ &&
+               !downstream_stopped_.load(std::memory_order_acquire)) {
+            // PollEvents 返回 SDK 内部缓冲区视图，不再拷到本地 event_buf_
+            DvsEvent* events = nullptr;
+            size_t n = sdk_->PollEvents(&events);
+            if (n > 0 && events) {
                 // 有事件：矩阵变换（可选）→ 累积
                 // frame_has_events/stat_events 基于原始事件数，
                 // 变换越界不影响 USB 断连判定与事件率统计
                 stat_events += n;
                 frame_has_events = true;
                 if (transform_enabled_) {
-                    n = ApplyTransform(event_buf_.get(), n);
+                    n = ApplyTransform(events, n);
                 }
-                if (n > 0) renderer_->Accumulate(event_buf_.get(), n);
+                if (n > 0) active->Accumulate(events, n);
             } else {
                 // 无事件：让出 CPU，等待新事件到来
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -849,60 +882,63 @@ void DvsCapture::CaptureLoop() {
         auto t1 = std::chrono::steady_clock::now();
         next_frame += frame_dur;
 
-        // 2. 获取空闲 dma-buf
-        auto dma_buf = AcquireBuffer();
-        if (!dma_buf) {
-            // 累积器已在帧开始时 Reset()，此处直接跳过
-            continue;
-        }
+        if (double_buffer_) {
+            // 双累积器：冻结当前槽交给渲染线程，采集线程立即返回下一帧轮询
+            int frozen = active_slot_;
+            int next   = frozen ^ 1;
 
-        // 3. 渲染到 dma-buf 的 mmap 地址（零拷贝关键）
-        void* render_dst = dma_buf->ptr;
-        if (!render_dst) continue;
+            // 等待目标槽空闲（渲染线程已完成渲染并 Reset）
+            {
+                std::unique_lock<std::mutex> lk(render_mtx_);
+                render_free_cv_.wait(lk, [&] {
+                    return slot_free_[next] || !running_ ||
+                           downstream_stopped_.load(std::memory_order_acquire);
+                });
+            }
+            if (!running_ || downstream_stopped_.load(std::memory_order_acquire)) break;
 
-        DmaHeap::SyncBegin(dma_buf->fd, false);
-        auto t2 = std::chrono::steady_clock::now();
-        renderer_->Render(render_dst);
-        auto t3 = std::chrono::steady_clock::now();
-        DmaHeap::SyncEnd(dma_buf->fd, false);
-        auto t4 = std::chrono::steady_clock::now();
+            auto dma_buf = AcquireBuffer();
+            if (!dma_buf) {
+                // 无输出缓冲：丢弃本帧，清空冻结槽后继续
+                renderers_[frozen]->Reset();
+            } else {
+                RenderJob job;
+                job.slot        = frozen;
+                job.buf         = std::move(dma_buf);
+                job.pts         = NowUs();
+                job.has_stat    = has_stat;
+                job.event_count = has_stat ? (uint32_t)sdk_stat.events_count : 0;
+                {
+                    std::lock_guard<std::mutex> lk(render_mtx_);
+                    slot_free_[frozen] = false;
+                    render_jobs_.push_back(std::move(job));
+                }
+                active_slot_ = next;
+                render_cv_.notify_one();
+            }
+            t_poll += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        } else {
+            // 单线程渲染路径（自定义渲染器）
+            auto dma_buf = AcquireBuffer();
+            if (dma_buf && dma_buf->ptr) {
+                DmaHeap::SyncBegin(dma_buf->fd, false);
+                auto t2 = std::chrono::steady_clock::now();
+                renderers_[0]->Render(dma_buf->ptr);
+                auto t3 = std::chrono::steady_clock::now();
+                DmaHeap::SyncEnd(dma_buf->fd, false);
+                auto t4 = std::chrono::steady_clock::now();
 
-        // 4. 输出帧
-        Frame frame;
-        frame.info = info_;
-        frame.buf = dma_buf;
-        frame.pts = NowUs();
-        // 携带 SDK 统计的事件率(events/sec),供 event_count 检测模式使用
-        // 复用前面已拉取的 sdk_stat，避免重复调用
-        if (has_stat) {
-            frame.event_count = (uint32_t)sdk_stat.events_count;
-        }
-
-        // 4a. 始终喂检测队列(非阻塞,满则丢;shared_ptr 共享 buf 生命周期)
-        if (det_queue_) {
-            det_queue_->Push(Frame(frame), 0);  // 0ms 超时=非阻塞
-        }
-
-        // 4b. 推流门控:开→Push 到 cap_queue(推流);关→跳过(下游 idle)
-        if (!stream_gate_ || stream_gate_->load(std::memory_order_acquire)) {
-            if (!out_queue_->Push(std::move(frame), 1000)) {
-                // Push 返回 false 有两种情况：
-                //   1) 队列满（超时）：丢帧继续，buffer 由 shared_ptr 析构自动归还
-                //   2) 队列已停止（下游关闭）：应立即退出采集线程
-                if (out_queue_->IsStopped()) {
-                    LOG_INFO("[{}] downstream queue stopped, exiting capture loop", log_tag_);
+                if (!EmitFrame(dma_buf, NowUs(), has_stat,
+                               has_stat ? (uint32_t)sdk_stat.events_count : 0)) {
                     break;
                 }
+                stat_frames++;
+                t_render += std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();
+                t_sync   += std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3).count() +
+                            std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
             }
+            t_poll += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
         }
-        stat_frames++;
-        if (watchdog_feed_) watchdog_feed_();
-
-        // 累计耗时
-        t_poll   += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-        t_render += std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();
-        t_sync   += std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3).count() +
-                    std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
 
         // 6. 每3秒输出统计
         auto now = std::chrono::steady_clock::now();
@@ -910,21 +946,42 @@ void DvsCapture::CaptureLoop() {
             // SDK 原生统计（带宽、事件率）
             IDvsSdk::StatInfo sdk_stat;
             bool has_stat = sdk_->GetStatistic(sdk_stat);
+            // 按真实耗时换算帧率（stat_frames 是窗口内帧数）
+            double elapsed_s = std::chrono::duration<double>(now - last_stat).count();
+            if (elapsed_s <= 0.0) elapsed_s = 3.0;
+
+            // 双缓冲模式下帧数与渲染/同步耗时由渲染线程统计
+            uint64_t win_frames = double_buffer_
+                ? stat_render_frames_.exchange(0, std::memory_order_relaxed)
+                : stat_frames;
+            uint64_t win_render = double_buffer_
+                ? stat_render_us_.exchange(0, std::memory_order_relaxed) : t_render;
+            uint64_t win_sync   = double_buffer_
+                ? stat_sync_us_.exchange(0, std::memory_order_relaxed) : t_sync;
 
             // 累计丢弃事件数
             uint64_t dropped = 0;
             sdk_->GetDroppedCount(dropped);
 
+            // SDK 异步缓冲区 backlog：上次 PollEvents 交换后新到、尚未取走的事件数
+            size_t available = 0;
+            bool has_avail = sdk_->GetAvailableEvents(available);
+            double backlog_ms = 0.0;
+            if (has_avail && has_stat && sdk_stat.events_count > 0) {
+                backlog_ms = (double)available * 1000.0 / (double)sdk_stat.events_count;
+            }
+
             if (has_stat) {
                 double bw_mbs = sdk_stat.bandwidth_byte / 1048576.0;
-                LOG_INFO("[{}] DVS stats: {:.2f} MEv/s, {} fps, bw={:.2f} MB/s | "
-                         "dropped={} | poll={}ms render={}ms sync={}ms",
+                LOG_INFO("[{}] DVS stats: {:.2f} MEv/s, {:.1f} fps, bw={:.2f} MB/s | "
+                         "dropped={} | backlog={} ev ({:.1f}ms) | poll={}ms render={}ms sync={}ms",
                          log_tag_,
-                         sdk_stat.events_count / 1000000.0, stat_frames,
+                         sdk_stat.events_count / 1000000.0, win_frames / elapsed_s,
                          bw_mbs,
                          dropped,
-                         t_poll / 1000.0, t_render / 1000.0,
-                         t_sync / 1000.0);
+                         has_avail ? available : (size_t)-1, backlog_ms,
+                         t_poll / 1000.0, win_render / 1000.0,
+                         win_sync / 1000.0);
                 // 带宽过低检测: < 0.05 MB/s 持续 15s(5次×3s) 视为连接异常
                 // 仅 strategy="reboot" 时生效;单次低带宽可能是静止场景,持续15s才确证异常
                 if (strategy_ == Strategy::kReboot && bw_mbs < 0.05) {
@@ -937,13 +994,14 @@ void DvsCapture::CaptureLoop() {
                     low_bw_count_ = 0;
                 }
             } else {
-                LOG_INFO("[{}] DVS stats: {} events/s, {} fps | "
-                         "dropped={} | poll={}ms render={}ms sync={}ms",
+                LOG_INFO("[{}] DVS stats: {} events/s, {:.1f} fps | "
+                         "dropped={} | backlog={} ev | poll={}ms render={}ms sync={}ms",
                          log_tag_,
-                         stat_events, stat_frames,
+                         stat_events, win_frames / elapsed_s,
                          dropped,
-                         t_poll / 1000.0, t_render / 1000.0,
-                         t_sync / 1000.0);
+                         has_avail ? available : (size_t)-1,
+                         t_poll / 1000.0, win_render / 1000.0,
+                         win_sync / 1000.0);
             }
             stat_events = 0;
             stat_frames = 0;
@@ -953,8 +1011,104 @@ void DvsCapture::CaptureLoop() {
     }
 }
 
+// === 渲染线程：渲染冻结槽并输出帧 ===
+void DvsCapture::RenderLoop() {
+    for (;;) {
+        RenderJob job;
+        {
+            std::unique_lock<std::mutex> lk(render_mtx_);
+            render_cv_.wait(lk, [&] { return render_stop_ || !render_jobs_.empty(); });
+            if (render_jobs_.empty()) {
+                if (render_stop_) break;
+                continue;
+            }
+            job = std::move(render_jobs_.front());
+            render_jobs_.pop_front();
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        DmaHeap::SyncBegin(job.buf->fd, false);
+        auto t2 = std::chrono::steady_clock::now();
+        renderers_[job.slot]->Render(job.buf->ptr);
+        auto t3 = std::chrono::steady_clock::now();
+        DmaHeap::SyncEnd(job.buf->fd, false);
+        auto t4 = std::chrono::steady_clock::now();
+
+        stat_render_us_.fetch_add(
+            std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count(),
+            std::memory_order_relaxed);
+        stat_sync_us_.fetch_add(
+            std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3).count() +
+            std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count(),
+            std::memory_order_relaxed);
+
+        bool ok = EmitFrame(job.buf, job.pts, job.has_stat, job.event_count);
+        stat_render_frames_.fetch_add(1, std::memory_order_relaxed);
+
+        // 渲染完成 → 清空该槽并归还给采集线程
+        renderers_[job.slot]->Reset();
+        {
+            std::lock_guard<std::mutex> lk(render_mtx_);
+            slot_free_[job.slot] = true;
+        }
+        render_free_cv_.notify_all();
+
+        if (!ok) {
+            // 下游已停止：通知采集线程退出
+            downstream_stopped_.store(true, std::memory_order_release);
+            render_free_cv_.notify_all();
+            break;
+        }
+    }
+}
+
+bool DvsCapture::EmitFrame(const std::shared_ptr<DmaBuffer>& buf, uint64_t pts,
+                           bool has_stat, uint32_t event_count) {
+    Frame frame;
+    frame.info = info_;
+    frame.buf = buf;
+    frame.pts = pts;
+    // 携带 SDK 统计的事件率(events/sec),供 event_count 检测模式使用
+    if (has_stat) {
+        frame.event_count = event_count;
+    }
+
+    // 始终喂检测队列(非阻塞,满则丢;shared_ptr 共享 buf 生命周期)
+    if (det_queue_) {
+        det_queue_->Push(Frame(frame), 0);
+    }
+
+    // 推流门控:开→Push 到 cap_queue(推流);关→跳过(下游 idle)
+    if (!stream_gate_ || stream_gate_->load(std::memory_order_acquire)) {
+        if (!out_queue_->Push(std::move(frame), 0)) {
+            // Push 返回 false 有两种情况：
+            //   1) 队列满（超时）：丢帧继续，buffer 由 shared_ptr 析构自动归还
+            //   2) 队列已停止（下游关闭）：应停止采集
+            if (out_queue_->IsStopped()) {
+                LOG_INFO("[{}] downstream queue stopped, exiting render loop", log_tag_);
+                return false;
+            }
+        }
+    }
+    if (watchdog_feed_) watchdog_feed_();
+    return true;
+}
+
 // === SDK 重连：USB 软件重置 → Close → 等待 → 重新 Open ===
 bool DvsCapture::ReconnectSdk() {
+    // 与应用层通道重建互斥：两者都会对同一台 DVS 做 Close / USB 复位 / Open。
+    // 拿不到恢复权说明 Application::RestartChannel 正在重建本通道，
+    // 这里直接结束采集线程（返回 false → CaptureLoop break），把设备交给重建流程，
+    // 避免两套 5s 等待、两次 USB 复位互相打断。
+    if (!WatchdogManager::TryBeginDeviceRecovery()) {
+        LOG_WARN("[{}] device recovery owned by another owner (pipeline rebuild), "
+                 "stop capture thread and let rebuild take over", log_tag_);
+        return false;
+    }
+    struct RecoveryGuard {
+        ~RecoveryGuard() { WatchdogManager::EndDeviceRecovery(); }
+    } recovery_guard;
+
     LOG_WARN("[{}] DVS SDK reconnect attempt {}/{}", log_tag_, reconnect_count_ + 1, max_reconnect_);
 
     // === 关键：先关闭 SDK，停止 async 后台轮询线程并释放 libusb 句柄 ===

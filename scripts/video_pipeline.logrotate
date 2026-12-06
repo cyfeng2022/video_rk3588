@@ -1,0 +1,31 @@
+# video_pipeline 服务 stdout/stderr 日志轮转规则
+#
+# 部署：
+#   sudo cp scripts/video_pipeline.logrotate /etc/logrotate.d/video_pipeline
+#   sudo systemctl restart logrotate.timer   # 或 cron，取决于镜像
+#
+# 验证（不实际执行，只看会怎么转）：
+#   sudo logrotate -d /etc/logrotate.d/video_pipeline
+# 强制立即轮转一次（测试用）：
+#   sudo logrotate -f /etc/logrotate.d/video_pipeline
+#
+# 为什么用 copytruncate：
+#   systemd 一直持有 service.log 的文件句柄，普通 rename 轮转后它仍往旧 fd 写，
+#   新文件会是空的。copytruncate 先拷贝走再清空原文件，句柄不变，systemd 无感。
+#   代价：拷贝到截断的瞬间可能丢几行日志——对配置摘要/崩溃栈这种低频输出可忽略。
+#
+# 关于 su：
+#   service 以 User=root 运行，service.log 属主是 root；logs/ 目录也是程序(root)创建。
+#   若你的 logs/ 目录属主是 firefly 且权限较宽松，logrotate 可能因 "insecure
+#   permissions" 跳过整条规则，届时把下面的 "su root root" 改成 "su firefly firefly"。
+
+/home/firefly/dvsense/video_pipeline/build/logs/service.log {
+    size 20M          # 单文件超过 20M 才轮转（logrotate 运行时检查，默认每天跑一次）
+    rotate 5          # 最多保留 5 个历史文件（service.log.1 ~ .5），更旧的删除 → 循环覆盖
+    missingok         # 文件不存在不报错
+    notifempty        # 空文件不轮转
+    copytruncate      # 见上，必须
+    compress          # 轮转后的历史文件用 gzip 压缩
+    delaycompress     # 最近一份 .1 不压缩，方便直接 tail；.2 起才压缩
+    su root root      # 以 root 执行轮转，避免目录权限拦截
+}

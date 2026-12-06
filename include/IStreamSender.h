@@ -15,6 +15,7 @@
 
 #include "common.h"
 #include <string>
+#include <vector>
 
 // 网络传输协议（定义在此处，被 StreamSender / GstSender / Pipeline 共用）
 enum class Transport {
@@ -29,6 +30,9 @@ public:
     virtual void SetLogTag(const std::string& tag) = 0;
     virtual void Init(const std::string& server_ip, int server_port,
                       Transport transport = Transport::TCP) = 0;
+    // 可选：多目的地推流（1..N）。默认实现忽略；
+    // 支持的后端（GstSender）会把同一份码流镜像到列表中的每个地址。
+    virtual void SetServers(const std::vector<std::string>& /*ips*/, int /*port*/) {}
     virtual bool Start(BlockingQueue<EncPacket>* in_queue) = 0;
     virtual void Stop() = 0;
 };

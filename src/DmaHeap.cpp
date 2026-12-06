@@ -11,36 +11,76 @@
 #include <linux/dma-heap.h>
 
 #include <cstring>
-#include <errno.h>
+#include <cerrno>
+#include <atomic>
 
 // Linux DMA-BUF sync ioctl（用户空间缓存同步）
 #include <linux/dma-buf.h>
 
-DmaHeap::~DmaHeap() {}
+namespace {
 
-int DmaHeap::Alloc(size_t size) {
-    // 优先使用 CMA heap（物理连续，RGA/MPP 最佳性能）
-    int heap_fd = ::open("/dev/dma_heap/linux,cma", O_RDWR | O_CLOEXEC);
-    if (heap_fd < 0) {
-        // 回退到 system heap
-        heap_fd = ::open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
-        if (heap_fd < 0) {
-            LOG_ERROR("open dma_heap failed: {}", strerror(errno));
-            return -1;
-        }
-    }
+struct HeapChoice {
+    const char* path;
+    const char* name;
+};
+
+// cma: 厂商内核（如 Rockchip）的 CMA 堆命名；linux,cma: 主线内核命名；两者语义相同
+constexpr HeapChoice kHeapChoices[] = {
+    {"/dev/dma_heap/cma",       "cma"},
+    {"/dev/dma_heap/linux,cma", "linux,cma"},
+    {"/dev/dma_heap/system",    "system"},
+};
+
+int AllocFromHeap(const char* path, size_t size) {
+    int heap_fd = ::open(path, O_RDWR | O_CLOEXEC);
+    if (heap_fd < 0) return -1;
 
     struct dma_heap_allocation_data alloc{};
     alloc.len = size;
     alloc.fd_flags = O_CLOEXEC | O_RDWR;
 
-    if (::ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
-        LOG_ERROR("DMA_HEAP_IOCTL_ALLOC failed: {}", strerror(errno));
-        ::close(heap_fd);
+    int ret = ::ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc);
+    int err = errno;
+    ::close(heap_fd);
+    if (ret < 0) {
+        errno = err;
         return -1;
     }
-    ::close(heap_fd);
     return alloc.fd;
+}
+
+}  // namespace
+
+int AllocDmaBufAuto(size_t size) {
+    // 记录上次成功的堆，只在首次选择或发生切换时打印，避免每块缓冲刷屏
+    static std::atomic<int> chosen{-1};
+    int last_errno = 0;
+    constexpr int kCount = sizeof(kHeapChoices) / sizeof(kHeapChoices[0]);
+    for (int i = 0; i < kCount; ++i) {
+        int fd = AllocFromHeap(kHeapChoices[i].path, size);
+        if (fd >= 0) {
+            int prev = chosen.exchange(i);
+            if (prev < 0) {
+                LOG_INFO("dma-buf heap: {}", kHeapChoices[i].name);
+            } else if (prev != i) {
+                LOG_WARN("dma-buf heap switched: {} -> {}",
+                         kHeapChoices[prev].name, kHeapChoices[i].name);
+            }
+            return fd;
+        }
+        last_errno = errno;
+    }
+    LOG_ERROR("dma-buf alloc {} bytes failed (cma/linux,cma/system): {}",
+              size, strerror(last_errno));
+    errno = last_errno;
+    return -1;
+}
+
+DmaHeap::~DmaHeap() {}
+
+int DmaHeap::Alloc(size_t size) {
+    // 优先 CMA（物理连续），不可用或耗尽时逐级回退
+    return AllocDmaBufAuto(size);
 }
 
 void* DmaHeap::Map(int fd, size_t size) {

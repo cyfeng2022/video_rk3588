@@ -16,6 +16,7 @@
 #include "RGAConverter.h"
 #include "MPPEncoder.h"
 #include "IStreamSender.h"
+#include <vector>
 #include "StreamSender.h"
 #include "GstSender.h"
 #include <functional>
@@ -56,8 +57,10 @@ struct PipelineConfig {
     bool    low_latency   = true;    // 低延迟模式（无 B 帧）
 
     // 网络
-    std::string server_ip = "192.168.1.100";
-    int     server_port   = 8080;
+    std::string server_ip  = "192.168.1.100";
+    std::string server_ip2;                 // 兼容字段：镜像目标（= servers[1]）
+    std::vector<std::string> servers;        // 推流目标（1..N，优先于 server_ip/server_ip2）
+    int     server_port    = 8080;
     Transport transport   = Transport::TCP;  // 传输协议: TCP / UDP
     // 发送后端：socket=自研私有协议；gst=GStreamer RTP/UDP（标准播放器可拉流）
     std::string backend   = "socket";

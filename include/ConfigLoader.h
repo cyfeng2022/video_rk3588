@@ -55,7 +55,7 @@ struct ChannelConfig {
         int         fps                = 30;
         std::string output_format      = "bgr";    // bgr / nv12
         int         pool_size          = 4;
-        size_t      event_batch        = 65536;     // 单次轮询最大事件数 (支持 "512K"/"4M" 后缀)
+        size_t      event_batch        = 65536;     // 已废弃：保留仅为兼容旧配置，限流请改用 max_buffer_events
         size_t      max_buffer_events  = 500000;    // 异步模式缓冲区上限 (支持 "4M" 后缀, 超限丢弃旧事件)
         std::string render_mode        = "red_green";  // 事件渲染配色: red_green / blue_white / gray
         int         render_brightness  = 8;           // 渲染亮度增益 (1~16, 默认8)
@@ -71,7 +71,7 @@ struct ChannelConfig {
     struct Encoder {
         int         bitrate     = 4000000;      // 目标码率 (bps)
         int         gop         = 60;           // GOP 长度（I 帧间隔）
-        std::string rc_mode     = "cbr";        // 码率控制: cbr / vbr
+        std::string rc_mode     = "cbr";        // 码率控制: cbr / vbr / fixqp
         std::string profile     = "high";       // H.264 Profile: baseline / main / high
         double      level       = 4.1;          // H.264 Level (3.1, 4.0, 4.1, 5.1...)
         int         qp_init     = 26;           // 初始 QP (10-51)
@@ -81,11 +81,18 @@ struct ChannelConfig {
     // 网络参数
     struct Network {
         std::string server_ip   = "192.168.1.100";
+        std::string server_ip2;              // 兼容字段：归一化后取 servers[1]
+        std::vector<std::string> servers;    // 推流目标（1..N，归一化后必填）
         int         server_port  = 0;        // 0=未设置,需从顶层 network 派生
         int         port_offset  = 0;        // 端口偏移(相对 port_base + stride×device_index)
         std::string transport   = "tcp";     // 传输协议: tcp / udp
         std::string backend     = "socket";  // 发送后端: socket / gst
     } network;
+
+    // 管线队列深度：同时决定 cap/nv12/enc 三个队列容量，以及 RGA 输出池
+    // 大小（queue_cap+1 个 NV12 dma-buf）。越小越省 CMA、越早反压上游；
+    // 越大越抗抖动。默认 10，CMA 紧张的板卡推荐 3~4
+    int queue_cap = 10;
 
     // 重连/超时参数（USB 断流恢复策略，可选；缺省用各 source 内置默认值）
     //   strategy           : "sdk"(默认,SDK 级重连) 或 "reboot"(检测到断连直接系统重启)
@@ -116,13 +123,15 @@ struct AppConfig {
     //   device_index 从 heartbeat.device_id 提取数字 (SN0001→1, SN0002→2)
     struct NetworkConfig {
         std::string server_ip;                 // 默认服务器 IP（空=不继承）
+        std::string server_ip2;                // 兼容字段：归一化后取 servers[1]
+        std::vector<std::string> servers;      // 顶层默认目标列表（1..N）
         int         port_base    = 0;          // 端口基址(0=不派生)
         int         port_stride  = 2;          // 每台设备占用的端口数
         std::string transport;                 // 默认传输协议（空=不继承）
         std::string backend;                   // 默认发送后端（空=不继承）
     } network;
 
-    // 设备心跳：定时向各通道 server_ip 的独立端口发 UDP 包，告知服务器设备在线
+    // 设备心跳：定时向各通道所有推流目标（servers）的独立端口发 UDP 包，告知设备在线
     struct Heartbeat {
         int           interval_seconds = 5;     // 心跳发送间隔(秒)
         int           port             = 9090;  // 心跳独立端口(0=禁用心跳)
@@ -136,6 +145,16 @@ struct AppConfig {
         int         port    = 9091;     // 指令监听端口（独立于心跳端口）
         std::string token;              // 可选明文口令，非空时指令必须携带匹配
     } remote_command;
+
+    // 维保重启：整机 reboot，用于回收 CMA（进程重启无法归还内核 CMA）
+    // 触发条件 = 处于每日维护窗口 且 CMA 可用连续低于阈值达 persist 秒（两者同时满足）
+    struct MaintenanceReboot {
+        bool enabled            = false; // 总开关（默认关闭，需 config.json 显式开启）
+        int  cma_threshold_mb   = 5;     // CMA 可用低于此值判定为耗尽
+        int  cma_persist_sec    = 60;    // 连续低于阈值多久后触发（采样周期 3s）
+        int  window_start_hour  = 2;     // 维护窗口起始小时（含）
+        int  window_end_hour    = 3;     // 维护窗口结束小时（不含）
+    } maintenance_reboot;
 
     // 检测门控：DVS 帧先做目标检测，有目标才推两路流
     struct Detection {
@@ -168,6 +187,7 @@ private:
     void ParseWatchdog(const nlohmann::json& j);
     void ParseHeartbeat(const nlohmann::json& j);
     void ParseRemoteCommand(const nlohmann::json& j);
+    void ParseMaintenanceReboot(const nlohmann::json& j);
     void ParseDetection(const nlohmann::json& j);
     void ParseNetwork(const nlohmann::json& j);
     // 端口派生：channel.server_port==0 时按 device_id 从顶层 network 派生

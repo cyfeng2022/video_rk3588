@@ -4,7 +4,13 @@
  * 复用现有 MPP 编码器输出的 H.264 (byte-stream, AU 对齐) 码流，
  * 通过 GStreamer pipeline 推送为标准 RTP/UDP 流：
  *
- *   appsrc ! h264parse ! rtph264pay ! udpsink host=IP port=PORT
+ *   单目标:   appsrc ! h264parse ! rtph264pay ! udpsink host=IP port=PORT
+ *   多目标:   appsrc ! h264parse ! rtph264pay ! tee name=t
+ *               t. ! queue ! udpsink host=IP1 port=PORT
+ *               t. ! queue ! udpsink host=IP2 port=PORT
+ *               t. ! queue ! udpsink host=IP3 port=PORT
+ *
+ *   多目标只复用已打包的 RTP 包，不做二次编码/打包；servers 为空时行为与单目标一致。
  *
  * 接收端可用标准播放器直接拉流，无需自研接收端：
  *   ffplay -fflags nobuffer -flags low_latency -i udp://0.0.0.0:PORT
@@ -25,6 +31,7 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <vector>
 
 class GstSender : public IStreamSender {
 public:
@@ -34,14 +41,16 @@ public:
     void SetLogTag(const std::string& tag) override { log_tag_ = tag; }
     void Init(const std::string& server_ip, int server_port,
               Transport transport = Transport::UDP) override;
+    void SetServers(const std::vector<std::string>& ips, int port) override;
     bool Start(BlockingQueue<EncPacket>* in_queue) override;
     void Stop() override;
 
 private:
     void PushLoop();   // 推送线程：从队列取包 → appsrc push
 
-    std::string         server_ip_;
-    int                 server_port_ = 0;
+    std::string         server_ip_;               // 主地址（servers 为空时的兜底）
+    std::vector<std::string> servers_;            // 全部推流目标（1..N）
+    int                 server_port_   = 0;
     Transport           transport_   = Transport::UDP;
 
     std::thread         thread_;

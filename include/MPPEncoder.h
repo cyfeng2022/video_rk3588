@@ -21,7 +21,7 @@ struct EncoderConfig {
     int     fps         = 30;
     int     gop         = 60;       // GOP 长度
     int     bitrate     = 4000000;  // 目标码率（bps）
-    int     rc_mode     = 0;        // 0=CBR, 1=VBR
+    int     rc_mode     = 0;        // 0=VBR, 1=CBR, 2=FIXQP, 3=AVBR
     int     profile     = 100;      // H264: 66=Baseline, 77=Main, 100=High
     int     level       = 41;       // H264 level 4.1
     int     qp_init     = 26;       // 初始 QP
@@ -50,7 +50,6 @@ public:
 private:
     void EncodeLoop();
     bool ConfigureEncoder();
-    void GetSpsPps();
 
     EncoderConfig                cfg_;
     FrameInfo                    frame_info_;     // 输入帧信息
@@ -59,9 +58,6 @@ private:
     MppApi*                      mpi_       = nullptr;
     MppEncCfg                    enc_cfg_   = nullptr;
     MppBufferGroup               buf_group_ = nullptr;
-
-    std::shared_ptr<uint8_t>     sps_pps_;        // SPS/PPS 数据
-    size_t                       sps_pps_size_ = 0;
 
     std::thread                  thread_;
     std::atomic<bool>            running_{false};

@@ -6,12 +6,12 @@
  * 支持两种事件采集模式（通过 config.json 配置）：
  *
  * 1. 异步模式 (ASYNC)：
- *    SDK 内部线程通过回调推送事件 → 环形缓冲区 → PollEvents 批量读取
+ *    SDK 内部线程通过回调推送事件 → 双缓冲 → PollEvents 返回消费缓冲视图
  *    容量上限保护：超限时自动丢弃最旧事件（实时性优先）
  *
  * 2. 同步模式 (SYNC)：
- *    PollEvents 调用 getNextBatch 阻塞获取 → 直接转换输出
- *    无内部缓冲，逻辑简单，适合低事件率场景
+ *    PollEvents 调用 getNextBatch 阻塞获取 → 拷贝到消费缓冲并返回视图
+ *    无内部异步缓冲，逻辑简单，适合低事件率场景
  *
  * 依赖：DvsenseDriver SDK（libDvsenseDriver.so + libDvsenseBase.a）
  */
@@ -61,10 +61,11 @@ public:
 
     // === IDvsSdk 接口 ===
     bool Open(int& out_width, int& out_height) override;
-    size_t PollEvents(DvsEvent* events, size_t max_count) override;
+    size_t PollEvents(DvsEvent** out_events) override;
     void Close() override;
     bool GetStatistic(StatInfo& out) override;
     bool GetDroppedCount(uint64_t& out) override;
+    bool GetAvailableEvents(size_t& out) override;
 
 private:
     // 异步模式：SDK 回调
@@ -72,12 +73,8 @@ private:
                           const dvsense::Event2D* end);
 
     // 异步/同步 PollEvents
-    size_t PollEventsAsync(DvsEvent* events, size_t max_count);
-    size_t PollEventsSync(DvsEvent* events, size_t max_count);
-
-    // Event2D → DvsEvent 批量转换
-    size_t ConvertEvents(const dvsense::Event2D* src, size_t count,
-                         DvsEvent* dst, size_t max_count);
+    size_t PollEventsAsync(DvsEvent** out_events);
+    size_t PollEventsSync(DvsEvent** out_events);
 
     // === 配置 ===
     std::string serial_;
@@ -94,13 +91,13 @@ private:
     dvsense::CameraDevice     camera_;
     uint32_t                  callback_id_ = 0;
 
-    // === 异步模式缓冲区 ===
-    // 使用 vector + read_offset_ 模拟环形缓冲区：
-    //   - OnEventsReceived 追加到尾部，超限时推进 read_offset_ 丢弃旧事件
-    //   - PollEventsAsync 从 read_offset_ 处读取，定期 compact（memmove 到头部）
+    // === 异步模式缓冲区（双缓冲交换，零拷贝） ===
+    //   - write_buf_   : SDK 回调线程追加写入
+    //   - consume_buf_ : PollEvents 返回给调用方的视图，处理期间回调线程不触碰
+    //   - PollEventsAsync 只交换两者（O(1)），不再逐事件 memcpy / memmove
     std::mutex                     event_mtx_;
     std::vector<dvsense::Event2D>  write_buf_;
-    size_t                         read_offset_   = 0;   // 已读位置
+    std::vector<dvsense::Event2D>  consume_buf_;
     std::atomic<size_t>            dropped_count_{0};   // 累计丢弃事件数（线程安全）
 
     // === SDK 统计信息（由 setStatisticInfoCallback 回调更新） ===
