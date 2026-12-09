@@ -45,6 +45,8 @@ public:
 
     void Stop() override;
 
+    bool WaitFinished(int timeout_ms) override;
+
 private:
     void SendLoop();
     bool Connect();
@@ -69,6 +71,7 @@ private:
 
     std::thread         thread_;
     std::atomic<bool>   running_{false};
+    std::atomic<bool>   finished_{true};   // 线程是否已退出（未启动时为 true）
     BlockingQueue<EncPacket>* in_queue_ = nullptr;
 
     // 性能统计

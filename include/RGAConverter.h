@@ -31,6 +31,10 @@ public:
 
     void Stop();
 
+    // 等待转换线程处理完 EOS 后自然退出（优雅停机）。
+    // 返回 false 表示超时，调用方应继续 Stop() 强制中断。
+    bool WaitFinished(int timeout_ms);
+
 private:
     void ConvertLoop();
 
@@ -77,6 +81,7 @@ private:
 
     std::thread             thread_;
     std::atomic<bool>       running_{false};
+    std::atomic<bool>       finished_{true};   // 线程是否已退出（未启动时为 true）
     BlockingQueue<Frame>*   in_queue_  = nullptr;
     BlockingQueue<Frame>*   out_queue_ = nullptr;
     std::string             log_tag_ = "RGA";

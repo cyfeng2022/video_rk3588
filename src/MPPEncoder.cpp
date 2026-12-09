@@ -163,11 +163,13 @@ bool MPPEncoder::Start(BlockingQueue<Frame>* in_queue,
     }
     in_queue_ = in_queue;
     out_queue_ = out_queue;
+    finished_ = false;
     running_ = true;
     try {
         thread_ = std::thread(&MPPEncoder::EncodeLoop, this);
     } catch (const std::exception& e) {
         running_ = false;
+        finished_ = true;
         LOG_ERROR("[{}] failed to start encoder thread: {}", log_tag_, e.what());
         return false;
     }
@@ -175,8 +177,19 @@ bool MPPEncoder::Start(BlockingQueue<Frame>* in_queue,
 }
 
 void MPPEncoder::Stop() {
-    if (!running_.exchange(false)) return;
+    running_ = false;
     if (thread_.joinable()) thread_.join();
+    finished_ = true;
+}
+
+bool MPPEncoder::WaitFinished(int timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    while (!finished_.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
 }
 
 // 判断 H.264 码流是否包含 IDR 帧（关键帧）
@@ -440,4 +453,5 @@ void MPPEncoder::EncodeLoop() {
             stat_last_ = now;
         }
     }
+    finished_.store(true);
 }

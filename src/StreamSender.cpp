@@ -213,18 +213,37 @@ bool StreamSender::SendPacket(const EncPacket& pkt) {
 
 bool StreamSender::Start(BlockingQueue<EncPacket>* in_queue) {
     in_queue_ = in_queue;
+    finished_ = false;
     running_ = true;
-    thread_ = std::thread(&StreamSender::SendLoop, this);
+    try {
+        thread_ = std::thread(&StreamSender::SendLoop, this);
+    } catch (const std::exception& e) {
+        running_ = false;
+        finished_ = true;
+        LOG_ERROR("[{}] failed to start sender thread: {}", log_tag_, e.what());
+        return false;
+    }
     return true;
 }
 
 void StreamSender::Stop() {
-    if (!running_.exchange(false)) return;
+    running_ = false;
     if (thread_.joinable()) thread_.join();
+    finished_ = true;
     if (sock_fd_ >= 0) {
         ::close(sock_fd_);
         sock_fd_ = -1;
     }
+}
+
+bool StreamSender::WaitFinished(int timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    while (!finished_.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
 }
 
 void StreamSender::SendLoop() {
@@ -296,4 +315,5 @@ void StreamSender::SendLoop() {
             stat_last_ = now;
         }
     }
+    finished_.store(true);
 }

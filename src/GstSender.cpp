@@ -80,15 +80,38 @@ void GstSender::SetServers(const std::vector<std::string>& ips, int port) {
 }
 
 bool GstSender::Start(BlockingQueue<EncPacket>* in_queue) {
+#ifdef HAVE_GSTREAMER
+    if (!in_queue) {
+        LOG_ERROR("[{}] invalid queue for sender start", log_tag_);
+        return false;
+    }
     in_queue_ = in_queue;
+    finished_ = false;
     running_ = true;
-    thread_  = std::thread(&GstSender::PushLoop, this);
+    try {
+        thread_  = std::thread(&GstSender::PushLoop, this);
+    } catch (const std::exception& e) {
+        running_ = false;
+        finished_ = true;
+        LOG_ERROR("[{}] failed to start sender thread: {}", log_tag_, e.what());
+        return false;
+    }
     return true;
+#else
+    // 未编译 GStreamer 时明确失败，避免 Prepare 误判为通道就绪
+    (void)in_queue;
+    LOG_ERROR("[{}] GStreamer backend not compiled (HAVE_GSTREAMER off)",
+              log_tag_);
+    running_ = false;
+    finished_ = true;
+    return false;
+#endif
 }
 
 void GstSender::Stop() {
-    if (!running_.exchange(false)) return;
+    running_ = false;
     if (thread_.joinable()) thread_.join();
+    finished_ = true;
 
 #ifdef HAVE_GSTREAMER
     if (appsrc_ && pipeline_) {
@@ -103,6 +126,16 @@ void GstSender::Stop() {
         appsrc_   = nullptr;
     }
 #endif
+}
+
+bool GstSender::WaitFinished(int timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    while (!finished_.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
 }
 
 #ifdef HAVE_GSTREAMER
@@ -246,6 +279,7 @@ void GstSender::PushLoop() {
     gst_object_unref(pipe);
     pipeline_ = nullptr;
     appsrc_   = nullptr;
+    finished_.store(true);
 }
 #else
 // ===== 未启用 GStreamer 时的 stub：保证可编译，运行时降级提示 =====
@@ -253,5 +287,6 @@ void GstSender::PushLoop() {
     LOG_ERROR("[{}] GStreamer backend not compiled (HAVE_GSTREAMER off), "
               "fallback to socket backend in config", log_tag_);
     running_ = false;
+    finished_.store(true);
 }
 #endif // HAVE_GSTREAMER

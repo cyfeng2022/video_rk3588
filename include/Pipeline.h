@@ -66,7 +66,7 @@ struct PipelineConfig {
     std::string backend   = "socket";
 
     // 队列容量（控制延迟与内存）
-    // 值越小延时越低：1=流水线同步（~40ms延时），2=平衡（~70ms），3=默认（~100ms+）
+    // 值越小延时越低：1=流水线同步（~40ms延时），2=平衡（~70ms），10=默认（~330ms）
     // 增大队列容量防止快速运动时 buffer 耗尽导致的帧丢失
     int     queue_cap     = 10;
 };
@@ -101,8 +101,13 @@ public:
 
 private:
     PipelineConfig  cfg_;
-    std::atomic<bool> running_{false};
-    std::atomic<bool> prepared_{false};   // Prepare() 是否已完成（StartSources 前置检查）
+    std::atomic<bool> running_{false};        // 采集线程是否在运行（Pause 后为 false）
+    std::atomic<bool> prepared_{false};       // Prepare() 是否已成功完成
+    std::atomic<bool> prepare_called_{false}; // Prepare 只允许调用一次（队列不可重建）
+    std::atomic<bool> torn_down_{false};      // Stop 是否已完成，防止重复清理
+
+    // Prepare 失败时逆序停止已启动的下游并关闭队列
+    void AbortPrepare();
 
     // 数据源（由 SourceFactory 创建并经 SetVideoSource 注入）
     // Pipeline 不感知具体类型，仅持有 IVideoSource 抽象接口

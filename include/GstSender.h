@@ -45,6 +45,8 @@ public:
     bool Start(BlockingQueue<EncPacket>* in_queue) override;
     void Stop() override;
 
+    bool WaitFinished(int timeout_ms) override;
+
 private:
     void PushLoop();   // 推送线程：从队列取包 → appsrc push
 
@@ -55,6 +57,7 @@ private:
 
     std::thread         thread_;
     std::atomic<bool>   running_{false};
+    std::atomic<bool>   finished_{true};   // 线程是否已退出（未启动时为 true）
     BlockingQueue<EncPacket>* in_queue_ = nullptr;
 
     // GStreamer 句柄（实现内部使用，void* 屏蔽头文件依赖）

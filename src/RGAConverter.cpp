@@ -186,14 +186,33 @@ bool RGAConverter::Start(BlockingQueue<Frame>* in_queue,
                          BlockingQueue<Frame>* out_queue) {
     in_queue_ = in_queue;
     out_queue_ = out_queue;
+    finished_ = false;
     running_ = true;
-    thread_ = std::thread(&RGAConverter::ConvertLoop, this);
+    try {
+        thread_ = std::thread(&RGAConverter::ConvertLoop, this);
+    } catch (const std::exception& e) {
+        running_ = false;
+        finished_ = true;
+        LOG_ERROR("[{}] failed to start converter thread: {}", log_tag_, e.what());
+        return false;
+    }
     return true;
 }
 
 void RGAConverter::Stop() {
-    if (!running_.exchange(false)) return;
+    running_ = false;
     if (thread_.joinable()) thread_.join();
+    finished_ = true;
+}
+
+bool RGAConverter::WaitFinished(int timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    while (!finished_.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
 }
 
 void RGAConverter::ConvertLoop() {
@@ -206,7 +225,10 @@ void RGAConverter::ConvertLoop() {
             continue;
         }
         if (in_frame.eos) {
-            out_queue_->Push(std::move(in_frame));
+            // 有界等待：下游异常时不能让 EOS 转发永久阻塞 Stop
+            if (!out_queue_->Push(std::move(in_frame), 1000)) {
+                LOG_WARN("[{}] EOS forward to encoder timed out", log_tag_);
+            }
             break;
         }
 
@@ -409,4 +431,5 @@ void RGAConverter::ConvertLoop() {
             stat_last_ = now;
         }
     }
+    finished_.store(true);
 }

@@ -46,6 +46,10 @@ public:
 
     void Stop();
 
+    // 等待编码线程处理完 EOS（flush）后自然退出（优雅停机）。
+    // 返回 false 表示超时，调用方应继续 Stop() 强制中断。
+    bool WaitFinished(int timeout_ms);
+
     // 请求下一帧为关键帧
     void ForceKeyFrame();
 
@@ -79,6 +83,7 @@ private:
 
     std::thread                  thread_;
     std::atomic<bool>            running_{false};
+    std::atomic<bool>            finished_{true};   // 线程是否已退出（未启动时为 true）
     std::atomic<bool>            force_keyframe_{false};
     BlockingQueue<Frame>*        in_queue_  = nullptr;
     BlockingQueue<EncPacket>*    out_queue_ = nullptr;
