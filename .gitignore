@@ -10,3 +10,10 @@ logs/
 # 临时文件
 *.swp
 .DS_Store
+
+# 本地部署配置（含内网 IP / 设备序列号，禁止提交）
+scripts/deploy.conf
+scripts/deploy_inventory.tsv
+
+# 本地依赖源码（构建统一使用系统库）
+third_party/

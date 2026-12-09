@@ -35,15 +35,9 @@ VideoCapture::VideoCapture() {}
 
 VideoCapture::~VideoCapture() {
     Stop();
-    // V4l2Buffer 现在是 RAII，vector clear/销毁时自动 close dma_fd 和 munmap
-    // 这里只需关闭 V4L2 设备 fd
+    // 只需关闭 V4L2 设备 fd；buffer 资源由 BufferHandle 的 shared_ptr 管理：
+    // 本对象释放引用后，若仍有在途 DmaBuffer，等其释放时再统一 close+munmap
     if (fd_ >= 0) ::close(fd_);
-    // 移交所有权给 DmaBuffer 删除器：Stop 后 alive=false，下游释放 DmaBuffer 时
-    // 删除器负责 close fd + munmap，V4l2Buffer 析构见 dma_fd=-1/start=nullptr 跳过
-    for (auto& b : buffers_) {
-        b.dma_fd = -1;
-        b.start  = nullptr;
-    }
     buffers_.clear();
 }
 
@@ -190,18 +184,21 @@ bool VideoCapture::InitMmap() {
             return false;
         }
 
-        buffers_[i].length = buf.length;
-        buffers_[i].start = ::mmap(nullptr, buf.length,
-                                   PROT_READ | PROT_WRITE, MAP_SHARED,
-                                   fd_, buf.m.offset);
-        if (buffers_[i].start == MAP_FAILED) {
+        auto handle = std::make_shared<BufferHandle>();
+        handle->length = buf.length;
+        handle->start = ::mmap(nullptr, buf.length,
+                               PROT_READ | PROT_WRITE, MAP_SHARED,
+                               fd_, buf.m.offset);
+        if (handle->start == MAP_FAILED) {
+            handle->start = nullptr;
             LOG_ERROR("mmap failed: {}", strerror(errno));
             return false;
         }
 
         // 导出 dma-buf fd，供 RGA/MPP 零拷贝使用
-        buffers_[i].dma_fd = ExportDmaBuf(i);
-        if (buffers_[i].dma_fd < 0) return false;
+        handle->fd = ExportDmaBuf(i);
+        if (handle->fd < 0) return false;
+        buffers_[i].handle = std::move(handle);
     }
     return true;
 }
@@ -372,12 +369,13 @@ void VideoCapture::CaptureLoop() {
         // 注意：size 用 buffer 完整分配大小（非 bytesused），确保 MPP 导入正确
         // ptr 保存 V4L2 mmap 地址，供 RGAConverter fallback 路径做 cache 同步
         // v4l2_mmap=true 标记此 buffer 需走 importbuffer_virtualaddr 路径
-        auto* raw = new DmaBuffer(buffers_[idx].dma_fd, buffers_[idx].length,
-                                  buffers_[idx].start);
+        // handle 与 DmaBuffer 生命周期绑定：重建/停止后由最后一个持有者释放底层资源
+        const auto handle = buffers_[idx].handle;
+        auto* raw = new DmaBuffer(handle->fd, handle->length, handle->start);
         raw->v4l2_mmap = true;
         auto dma_buf = std::shared_ptr<DmaBuffer>(
             raw,
-            [rel = releasers_[idx], log_tag = log_tag_](DmaBuffer* p) {
+            [rel = releasers_[idx], handle, log_tag = log_tag_](DmaBuffer* p) {
                 if (rel->alive.load(std::memory_order_acquire)) {
                     // alive=true：buffer 循环复用，只 QBUF 归还，不释放 fd/mmap
                     struct v4l2_buffer buf;
@@ -398,15 +396,10 @@ void VideoCapture::CaptureLoop() {
                     } else {
                         rel->qbuf_success_count.fetch_add(1, std::memory_order_relaxed);
                     }
-                } else {
-                    // alive=false：buffer 已退役（Stop/Reopen），释放 fd 和 mmap 区域
-                    // 所有权由 V4l2Buffer 移交（CleanupDevice/析构设置 dma_fd=-1, start=nullptr）
-                    if (p->fd >= 0) { ::close(p->fd); p->fd = -1; }
-                    if (p->v4l2_mmap && p->ptr != nullptr && p->ptr != MAP_FAILED) {
-                        ::munmap(p->ptr, p->size);
-                        p->ptr = nullptr;
-                    }
                 }
+                // alive=false：buffer 已退役，无需手动 close/munmap。
+                // handle 的引用在此释放；当 VideoCapture 与其他在途帧都释放后，
+                // BufferHandle 析构统一 close(fd)+munmap，不会泄漏也不会提前释放。
                 delete p;
             });
 
@@ -550,19 +543,10 @@ void VideoCapture::CleanupDevice() {
     for (auto& r : releasers_) {
         if (r) r->alive.store(false, std::memory_order_release);
     }
-    // === 引用计数安全：不立即 munmap 或 close dma_fd ===
-    // 下游编码线程可能还持有 shared_ptr<DmaBuffer>，立即释放会导致 use-after-free
-    // dma_fd 关闭后 MPP 内部已 dup 的副本仍有效；mmap 区域保留到对象析构统一清理
-    // 短暂等待：让下游队列中的 shared_ptr 自然析构（队列满时 Push 失败会立即归还）
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    // 仅清理 fd 引用，mmap 区域由 V4l2Buffer 析构在对象销毁时统一释放
-    for (auto& b : buffers_) {
-        // 移交所有权给 DmaBuffer 删除器：alive=false 时负责 close fd + munmap
-        // V4l2Buffer 析构见 dma_fd=-1 / start=nullptr 时跳过，避免与下游使用中的 buffer 冲突
-        b.dma_fd = -1;   // 标记已移交，析构不再 close
-        b.start  = nullptr;  // 标记已移交，析构不再 munmap
-    }
-    buffers_.clear();   // V4l2Buffer 析构跳过（dma_fd=-1, start=nullptr）
+    // 释放本对象对 buffer 资源的引用。下游编码线程可能还持有 shared_ptr<DmaBuffer>，
+    // 其 handle 引用保证 dma-buf/mmap 不会提前释放；最后一个引用释放时统一回收。
+    // 无在途帧时（如一直采集超时），由这里直接释放，不会泄漏。
+    buffers_.clear();
     releasers_.clear();
     // 关闭设备 fd
     if (fd_ >= 0) { ::close(fd_); fd_ = -1; }

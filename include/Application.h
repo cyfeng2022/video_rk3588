@@ -23,6 +23,7 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <set>
 
 class Application {
@@ -84,9 +85,15 @@ private:
     std::unique_ptr<DetectorScheduler> detector_scheduler_;
 
     // --- 并发安全：保护 pipelines_ 的读写，防止 Watchdog 软恢复与主线程并发访问 ---
+    // 注意：该锁只保护槽位读写，不跨 Stop()/Prepare() 等耗时操作持有
     std::mutex                   channels_mutex_;
     // 正在重启的通道名集合，防止 Watchdog 对同一通道并发重入
     std::set<std::string>        restarting_channels_;
+
+    // 退出协调：Shutdown 后禁止新的通道重建；并等待已开始的重建收尾
+    std::atomic<bool>            shutting_down_{false};
+    int                          restarts_inflight_ = 0;   // 受 channels_mutex_ 保护
+    std::condition_variable      restarts_cv_;             // 重建计数归零时通知
 };
 
 #endif // VIDEO_PIPELINE_APPLICATION_H

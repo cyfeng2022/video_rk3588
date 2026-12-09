@@ -26,14 +26,39 @@
 #include "RgaApi.h"
 #include "rga.h"
 
+// 目标 dma-buf fd 池：由转换器和所有在途 DmaBuffer 共同持有。
+// 即使 Converter 先析构，deleter 仍能把 fd 安全归还到仍然存活的池里。
+struct RGAConverter::FdPool {
+    struct Slot {
+        int                 fd = -1;
+        rga_buffer_handle_t handle = 0;  // Init 时导入并缓存，避免每帧重复 import
+    };
+
+    std::mutex          mtx;
+    std::vector<Slot>   slots;
+    std::vector<size_t> free_idx;
+
+    ~FdPool() {
+        for (auto& s : slots) {
+            if (s.handle) releasebuffer_handle(s.handle);
+            if (s.fd >= 0) ::close(s.fd);
+        }
+    }
+
+    // 按 fd 找缓存的 handle（调用方需持锁）
+    rga_buffer_handle_t HandleOf(int fd) const {
+        for (const auto& s : slots) {
+            if (s.fd == fd) return s.handle;
+        }
+        return 0;
+    }
+};
+
 RGAConverter::RGAConverter() {}
 
 RGAConverter::~RGAConverter() {
     Stop();
-    std::lock_guard<std::mutex> lk(pool_mtx_);
-    for (int fd : free_pool_) {
-        if (fd >= 0) ::close(fd);
-    }
+    pool_.reset();  // 仅在最后一个在途 buffer 释放后才真正 close
     // 释放回退 buffer
     if (fallback_ptr_ && fallback_ptr_ != MAP_FAILED)
         ::munmap(fallback_ptr_, fallback_size_);
@@ -67,52 +92,94 @@ bool RGAConverter::Init(const FrameInfo& out_info, int pool_size) {
         return false;
     }
 
-    // 预分配目标 buffer 池
+    // 支持重复 Init：先释放上一次的 fallback，避免泄漏
+    if (fallback_ptr_ && fallback_ptr_ != MAP_FAILED)
+        ::munmap(fallback_ptr_, fallback_size_);
+    if (fallback_fd_ >= 0) ::close(fallback_fd_);
+    fallback_ptr_ = nullptr;
+    fallback_fd_ = -1;
+    fallback_size_ = 0;
+    fallback_failed_ = false;
+
+    // 预分配目标 buffer 池，并顺带把 RGA handle 导入缓存（之后每帧不再重复 import）
+    im_handle_param_t dst_param{};
+    dst_param.width  = out_info_.stride_w;
+    dst_param.height = out_info_.stride_h;
+    dst_param.format = ToRgaFormat(PixelFmt::NV12);
+
+    auto pool = std::make_shared<FdPool>();
     for (int i = 0; i < pool_size_; ++i) {
         int fd = AllocDmaBuf(dst_buf_size_);
         if (fd < 0) {
             LOG_ERROR("alloc dst dma-buf {} failed", i);
-            return false;
+            return false;  // pool 析构时自动 close 已分配的 fd
         }
-        free_pool_.push_back(fd);
-    }
-
-    // 预分配回退源 buffer（CMA dma-buf + mmap）
-    // 大小按源格式最大可能值计算：stride_w * stride_h * 3 (BGR888 最大)
-    // 与目标 buffer 同尺寸即可（源和目标分辨率相同，只是格式不同）
-    // 取源格式的最大字节数：YUYV=2bpp, BGR=3bpp, NV12=1.5bpp → 用 3bpp 最安全
-    fallback_size_ = (size_t)out_info.stride_w * out_info.stride_h * 3;
-    fallback_fd_ = AllocDmaBuf(fallback_size_);
-    if (fallback_fd_ >= 0) {
-        fallback_ptr_ = ::mmap(nullptr, fallback_size_, PROT_READ | PROT_WRITE,
-                               MAP_SHARED, fallback_fd_, 0);
-        if (fallback_ptr_ == MAP_FAILED) {
-            LOG_WARN("fallback buffer mmap failed, zero-copy only");
-            fallback_ptr_ = nullptr;
+        FdPool::Slot slot;
+        slot.fd = fd;
+        slot.handle = importbuffer_fd(fd, &dst_param);
+        if (slot.handle == 0) {
+            LOG_WARN("importbuffer_fd dst {} failed at init, will retry per frame", i);
         }
-    } else {
-        LOG_WARN("fallback buffer alloc failed, zero-copy only");
+        pool->free_idx.push_back(pool->slots.size());
+        pool->slots.push_back(slot);
     }
+    pool_ = std::move(pool);
 
+    // 回退源 buffer 改为惰性分配（见 EnsureFallback）：
+    // 只有 import 真的失败时才占用 CMA，正常零拷贝路径不额外占内存。
     return true;
 }
 
 std::shared_ptr<DmaBuffer> RGAConverter::AcquireDstBuffer() {
-    std::lock_guard<std::mutex> lk(pool_mtx_);
-    if (free_pool_.empty()) return nullptr;
-    int fd = free_pool_.back();
-    free_pool_.pop_back();
+    std::shared_ptr<FdPool> pool = pool_;  // deleter 持有池，避免捕获 this
+    if (!pool) return nullptr;
 
-    // 返回 shared_ptr，析构时归还到空闲池
+    size_t idx = 0;
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(pool->mtx);
+        if (pool->free_idx.empty()) return nullptr;
+        idx = pool->free_idx.back();
+        pool->free_idx.pop_back();
+        fd = pool->slots[idx].fd;
+    }
+
+    // 返回 shared_ptr，析构时按下标归还（fd 与缓存的 RGA handle 一一对应）
     return std::shared_ptr<DmaBuffer>(
         new DmaBuffer(fd, dst_buf_size_),
-        [this](DmaBuffer* p) {
+        [pool, idx](DmaBuffer* p) {
             {
-                std::lock_guard<std::mutex> lk(pool_mtx_);
-                free_pool_.push_back(p->fd);
+                std::lock_guard<std::mutex> lk(pool->mtx);
+                pool->free_idx.push_back(idx);
             }
             delete p;
         });
+}
+
+// 首次真正需要回退时才分配 CMA buffer（大小为源格式最大 3bpp，源/目标同分辨率）
+bool RGAConverter::EnsureFallback() {
+    if (fallback_ptr_ != nullptr) return true;
+    if (fallback_failed_) return false;
+
+    fallback_size_ = (size_t)out_info_.stride_w * out_info_.stride_h * 3;
+    fallback_fd_ = AllocDmaBuf(fallback_size_);
+    if (fallback_fd_ < 0) {
+        fallback_failed_ = true;
+        LOG_WARN("fallback buffer alloc failed, zero-copy only");
+        return false;
+    }
+    fallback_ptr_ = ::mmap(nullptr, fallback_size_, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, fallback_fd_, 0);
+    if (fallback_ptr_ == MAP_FAILED) {
+        fallback_ptr_ = nullptr;
+        ::close(fallback_fd_);
+        fallback_fd_ = -1;
+        fallback_failed_ = true;
+        LOG_WARN("fallback buffer mmap failed, zero-copy only");
+        return false;
+    }
+    LOG_INFO("fallback buffer allocated lazily: {} KB", fallback_size_ / 1024);
+    return true;
 }
 
 bool RGAConverter::Start(BlockingQueue<Frame>* in_queue,
@@ -135,8 +202,8 @@ void RGAConverter::ConvertLoop() {
 
     while (running_) {
         Frame in_frame;
-        if (!in_queue_->Pop(in_frame, 1000)) {
-            continue;  // 超时，重新检查 running_
+        if (!in_queue_->Pop(in_frame, 100)) {  // 100ms 超时，保证 Stop 快速响应
+            continue;
         }
         if (in_frame.eos) {
             out_queue_->Push(std::move(in_frame));
@@ -145,7 +212,13 @@ void RGAConverter::ConvertLoop() {
 
         // 实际源格式（可能每帧不同，这里按帧信息取）
         int cur_src_fmt = ToRgaFormat(in_frame.info.format);
-        if (cur_src_fmt < 0) continue;
+        if (cur_src_fmt < 0) {
+            if (++unknown_fmt_count_ <= 3 || unknown_fmt_count_ % 100 == 0) {
+                LOG_WARN("unsupported source format ({}), frame dropped (count={})",
+                         static_cast<int>(in_frame.info.format), unknown_fmt_count_);
+            }
+            continue;
+        }
 
         // 获取目标 buffer
         auto dst_buf = AcquireDstBuffer();
@@ -193,17 +266,21 @@ void RGAConverter::ConvertLoop() {
                          import_fail_count_);
             }
 
-            if (fallback_fd_ >= 0 && fallback_ptr_ != nullptr) {
+            if (EnsureFallback()) {
                 // 先确定一个有效源地址（mmap ptr 或临时映射 fd），只拷贝一次。
                 // 旧实现在 ptr==nullptr 时先对 nullptr 做 memcpy（UB），再重复拷贝一次。
-                size_t copy_size = std::min(in_frame.buf->size, fallback_size_);
+                const size_t src_bytes = in_frame.buf->size;
+                if (src_bytes > fallback_size_ &&
+                    (++copy_trunc_count_ <= 3 || copy_trunc_count_ % 100 == 0)) {
+                    LOG_WARN("source {} bytes > fallback {}, copy truncated (count={})",
+                             src_bytes, fallback_size_, copy_trunc_count_);
+                }
+                size_t copy_size = std::min(src_bytes, fallback_size_);
                 const void* src_ptr = in_frame.buf->ptr;
                 void* tmp_map = nullptr;
 
-                if (src_ptr != nullptr) {
-                    // V4L2 mmap 地址：失效 CPU 缓存后直接读
-                    ::msync(in_frame.buf->ptr, in_frame.buf->size, MS_INVALIDATE);
-                } else {
+                // src_ptr != nullptr 时直接读：V4L2 DQBUF 后内核已完成 cache 同步
+                if (src_ptr == nullptr) {
                     // CMA buffer 无 mmap 地址：临时映射 fd 读取
                     tmp_map = ::mmap(nullptr, in_frame.buf->size, PROT_READ,
                                      MAP_SHARED, in_frame.buf->fd, 0);
@@ -235,27 +312,45 @@ void RGAConverter::ConvertLoop() {
             }
         }
 
-        // === 导入目标 dma-buf 到 RGA ===
-        im_handle_param_t dst_param{};
-        dst_param.width = out_info_.stride_w;
-        dst_param.height = out_info_.stride_h;
-        dst_param.format = dst_fmt;
-        rga_buffer_handle_t dst_handle = importbuffer_fd(dst_buf->fd, &dst_param);
+        // === 获取目标 buffer 的 RGA handle（Init 已缓存，避免每帧重复 import）===
+        rga_buffer_handle_t dst_handle = 0;
+        bool own_dst_handle = false;
+        {
+            auto pool = pool_;
+            if (pool) {
+                std::lock_guard<std::mutex> lk(pool->mtx);
+                dst_handle = pool->HandleOf(dst_buf->fd);
+            }
+        }
         if (dst_handle == 0) {
-            LOG_ERROR("importbuffer_fd dst failed");
-            releasebuffer_handle(src_handle);
-            continue;
+            // Init 时导入失败才走到这里，按帧补偿导入
+            im_handle_param_t dst_param{};
+            dst_param.width  = out_info_.stride_w;
+            dst_param.height = out_info_.stride_h;
+            dst_param.format = dst_fmt;
+            dst_handle = importbuffer_fd(dst_buf->fd, &dst_param);
+            own_dst_handle = true;
+            if (dst_handle == 0) {
+                LOG_ERROR("importbuffer_fd dst failed");
+                releasebuffer_handle(src_handle);
+                continue;
+            }
         }
 
-        // 包装为 rga_buffer_t
+        // 包装为 rga_buffer_t：宽高用有效尺寸，stride 单独传，
+        // 避免把 padding 当作图像内容一起转换
         rga_buffer_t src = wrapbuffer_handle(src_handle,
+                                             in_frame.info.width,
+                                             in_frame.info.height,
+                                             cur_src_fmt,
                                              in_frame.info.stride_w,
-                                             in_frame.info.stride_h,
-                                             cur_src_fmt);
+                                             in_frame.info.stride_h);
         rga_buffer_t dst = wrapbuffer_handle(dst_handle,
+                                             out_info_.width,
+                                             out_info_.height,
+                                             dst_fmt,
                                              out_info_.stride_w,
-                                             out_info_.stride_h,
-                                             dst_fmt);
+                                             out_info_.stride_h);
 
         // 执行格式转换（同步模式）
         // BGR888/RGB888→NV12 使用 BT.601 full-range：
@@ -274,13 +369,15 @@ void RGAConverter::ConvertLoop() {
         stat_convert_us += std::chrono::duration_cast<std::chrono::microseconds>(cvt_t1 - cvt_t0).count();
         stat_frames++;
 
-        if (ret != IM_STATUS_SUCCESS) {
-            LOG_ERROR("imcvtcolor failed: {}", ret);
-        }
-
-        // 释放 RGA buffer handle（dma-buf fd 仍然有效）
+        // 释放 RGA buffer handle（源每帧导入；目标 handle 默认由池缓存持有）
         releasebuffer_handle(src_handle);
-        releasebuffer_handle(dst_handle);
+        if (own_dst_handle) releasebuffer_handle(dst_handle);
+
+        if (ret != IM_STATUS_SUCCESS) {
+            // 转换失败时目标 buffer 内容未定义，不能送入编码器，直接丢弃该帧
+            LOG_ERROR("imcvtcolor failed: {}, frame dropped", ret);
+            continue;
+        }
 
         // 构造输出帧（in_frame.buf 析构后归还采集 buffer）
         Frame out_frame;
@@ -289,18 +386,26 @@ void RGAConverter::ConvertLoop() {
         out_frame.pts = in_frame.pts;
         out_queue_->Push(std::move(out_frame), 1000);
 
+        if (used_fallback) stat_fallback_frames++;
+
         // 每3秒输出耗时统计
         auto now = std::chrono::steady_clock::now();
         if (now - stat_last_ >= std::chrono::seconds(3)) {
             double elapsed_s = std::chrono::duration<double>(now - stat_last_).count();
             if (elapsed_s <= 0.0) elapsed_s = 3.0;
+            std::string fb;
+            if (stat_fallback_frames > 0) {
+                fb = " [fallback " + std::to_string(stat_fallback_frames) + "/" +
+                     std::to_string(stat_frames) + "]";
+            }
             LOG_INFO("[{}] RGA stats: {:.1f} fps, convert={}ms (avg={}us/frame){}",
                      log_tag_, stat_frames / elapsed_s,
                      stat_convert_us / 1000.0,
                      stat_frames > 0 ? stat_convert_us / stat_frames : 0,
-                     used_fallback ? " [fallback]" : "");
+                     fb);
             stat_frames = 0;
             stat_convert_us = 0;
+            stat_fallback_frames = 0;
             stat_last_ = now;
         }
     }

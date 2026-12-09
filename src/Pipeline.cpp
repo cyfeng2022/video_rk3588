@@ -203,6 +203,13 @@ void Pipeline::Stop() {
 
     // 5. 停止发送器（会处理 EOS 然后退出）
     sender_->Stop();
+    // 编码器输出采用零拷贝（EncPacket 直接引用 MPP packet），
+    // 必须在 encoder_ 析构（mpp_destroy）之前清空残留 packet，
+    // 否则 shared_ptr 的 deleter 会在 MPP 上下文销毁后访问它。
+    {
+        EncPacket leftover;
+        while (enc_queue_->Pop(leftover, 0)) {}
+    }
     enc_queue_->Stop();
 
     LOG_INFO("Pipeline stopped");

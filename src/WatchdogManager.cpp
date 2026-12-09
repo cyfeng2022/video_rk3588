@@ -125,12 +125,22 @@ void WatchdogManager::Start() {
 
     running_ = true;
     thread_ = std::thread(&WatchdogManager::MonitorLoop, this);
+    recover_thread_ = std::thread(&WatchdogManager::RecoverLoop, this);
     LOG_INFO("[watchdog] started, timeout={}s", cfg_.timeout_seconds);
 }
 
 void WatchdogManager::Stop() {
     if (!running_.exchange(false)) return;
     if (thread_.joinable()) thread_.join();
+
+    // 停止恢复 worker：若正在重建通道，等待其完成后再退出，避免半途析构
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        recover_stop_ = true;
+        recover_queue_.clear();
+    }
+    recover_cv_.notify_all();
+    if (recover_thread_.joinable()) recover_thread_.join();
 
     // 关闭硬件看门狗（写 'V' magic close，停止硬件看门狗）
     if (hw_fd_ >= 0) {
@@ -171,48 +181,93 @@ void WatchdogManager::MonitorLoop() {
 
         for (const auto& stream_name : timed_out_streams) {
             // 分级恢复策略：
-            // 1. 优先尝试软件恢复（重启该通道 Pipeline）
-            // 2. 软件恢复失败累计达到 soft_reboot_limit 后，触发系统 reboot
+            // 1. 优先把通道投递给恢复 worker（不阻塞本线程，其它通道仍可被及时检测）
+            // 2. 软恢复失败累计达到 soft_reboot_limit 后，触发系统 reboot
             int fail_count = 0;
+            bool queued = false;
+            bool need_reboot = false;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
+                if (suspended_.count(stream_name) > 0) continue;  // 门控挂起，不恢复
+
                 fail_count = soft_fail_counts_[stream_name];
+                if (soft_recover_ && fail_count < cfg_.soft_reboot_limit) {
+                    // 恢复中的通道不重复入队
+                    if (recovering_.insert(stream_name).second) {
+                        recover_queue_.push_back(stream_name);
+                        queued = true;
+                    }
+                } else {
+                    need_reboot = true;
+                }
             }
 
-            if (soft_recover_ && fail_count < cfg_.soft_reboot_limit) {
-                LOG_WARN("[watchdog] stream '{}' timeout, attempting soft recover ({}/{})",
-                          stream_name, fail_count + 1, cfg_.soft_reboot_limit);
-                bool ok = soft_recover_(stream_name);
-                if (ok) {
-                    LOG_INFO("[watchdog] stream '{}' soft recover succeeded", stream_name);
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    soft_fail_counts_[stream_name] = 0;
-                    // 重新注册喂狗时间，给恢复后的通道一个宽限期
-                    feed_times_[stream_name] = std::chrono::steady_clock::now();
-                } else {
-                    LOG_ERROR("[watchdog] stream '{}' soft recover failed", stream_name);
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    soft_fail_counts_[stream_name]++;
-                }
+            if (queued) {
+                recover_cv_.notify_one();
                 continue;
             }
+            if (!need_reboot) continue;   // 已有一轮恢复在进行中
 
             // 软件恢复达到上限，触发系统 reboot
             LOG_ERROR("[watchdog] stream '{}' timeout, soft recover exhausted ({}/{}), "
                       "triggering system reboot!",
-                      stream_name, cfg_.soft_reboot_limit, cfg_.soft_reboot_limit);
+                      stream_name, fail_count, cfg_.soft_reboot_limit);
 
             if (!HardRebootNow("stream '" + stream_name + "' no data for >" +
                                std::to_string(cfg_.timeout_seconds) + "s")) {
                 // 重启被循环保护抑制（30min 内 ≥ 3 次 reboot）：
-                // 不再降级除名（两路缺一不可，单路流无意义），
-                // 继续让该路留在监控表里 → 每秒 MonitorLoop 会再次进入 soft recover 分支，
-                // 让它带着 soft_fail_counts_ 在下次 reboot 窗口恢复时自动触发 reboot。
-                // 同时保留现有降级日志，便于定位。
+                // 不降级除名（两路缺一不可，单路流无意义），通道保留在监控表，
+                // MonitorLoop 每秒会再次尝试 reboot，直到保护窗口滑过。
                 LOG_ERROR("[watchdog] stream '{}' reboot suppressed (loop guard active), "
-                          "will keep retrying soft recover until reboot allowed. "
+                          "will retry reboot every second until guard window expires. "
                           "NOT running degraded - all channels required.", stream_name);
             }
+        }
+    }
+}
+
+// 异步恢复 worker：串行执行各通道重建，避免阻塞 MonitorLoop 的超时检测。
+void WatchdogManager::RecoverLoop() {
+    for (;;) {
+        std::string name;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            recover_cv_.wait(lk, [this] {
+                return recover_stop_ || !recover_queue_.empty();
+            });
+            if (recover_queue_.empty()) {
+                if (recover_stop_) break;
+                continue;
+            }
+            name = std::move(recover_queue_.front());
+            recover_queue_.pop_front();
+        }
+
+        int fail_count = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            fail_count = soft_fail_counts_[name];
+        }
+        LOG_WARN("[watchdog] stream '{}' timeout, attempting soft recover ({}/{})",
+                 name, fail_count + 1, cfg_.soft_reboot_limit);
+
+        bool ok = soft_recover_ ? soft_recover_(name) : false;
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            recovering_.erase(name);
+            if (ok) {
+                soft_fail_counts_[name] = 0;
+                feed_times_[name] = std::chrono::steady_clock::now();
+            } else {
+                ++soft_fail_counts_[name];
+            }
+        }
+
+        if (ok) {
+            LOG_INFO("[watchdog] stream '{}' soft recover succeeded", name);
+        } else {
+            LOG_ERROR("[watchdog] stream '{}' soft recover failed", name);
         }
     }
 }

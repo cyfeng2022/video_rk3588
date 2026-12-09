@@ -90,10 +90,10 @@
                 "port_offset": 0
             },
             "reconnect": {
-                "strategy": "reboot",
+                "strategy": "auto",
                 "no_event_threshold": 300,
-                "max_reconnect": 5,
-                "reconnect_delay_s": 5
+                "max_reconnect": 1,
+                "reconnect_delay_s": 2
             }
         },
         {
@@ -120,10 +120,10 @@
                 "port_offset": 1
             },
             "reconnect": {
-                "strategy": "reboot",
+                "strategy": "auto",
                 "select_timeout_ms": 200,
                 "timeout_threshold": 15,
-                "max_reconnect": 5,
+                "max_reconnect": 1,
                 "reconnect_delay_s": 2
             }
         }

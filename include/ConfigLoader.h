@@ -95,14 +95,17 @@ struct ChannelConfig {
     int queue_cap = 10;
 
     // 重连/超时参数（USB 断流恢复策略，可选；缺省用各 source 内置默认值）
-    //   strategy           : "sdk"(默认,SDK 级重连) 或 "reboot"(检测到断连直接系统重启)
+    //   strategy           : "auto"(默认) 源内自愈(max_reconnect 次) → 失败后退出采集线程
+    //                        交由看门狗重建通道 → 仍失败才整机 reboot；
+    //                        "sdk" 与 auto 等价（兼容旧配置）；
+    //                        "reboot" 紧急模式：检测到断连直接系统重启
     //   select_timeout_ms : v4l2 select 超时(ms)，缩短可加速线程退出
     //   timeout_threshold  : v4l2 连续超时几次触发重连
     //   no_event_threshold : dvs 连续无事件帧数阈值，超过触发重连
-    //   max_reconnect      : 最大 SDK 重连次数（超过则退出线程，交由 watchdog）；strategy="reboot" 时不生效
+    //   max_reconnect      : 源内自愈次数上限（auto 模式下建议 1，超时后交给看门狗）；strategy="reboot" 时不生效
     //   reconnect_delay_s  : 重连基础延迟(s)，实际 = base + 已重试次数；strategy="reboot" 时不生效
     struct Reconnect {
-        std::string strategy           = "sdk";
+        std::string strategy           = "auto";
         int select_timeout_ms  = 200;
         int timeout_threshold  = 15;
         int no_event_threshold = 150;

@@ -1,4 +1,5 @@
 #include "Logger.h"
+#include <algorithm>
 #include <atomic>
 #include "spdlog/spdlog.h"
 #include "spdlog/sinks/stdout_color_sinks.h"
@@ -6,6 +7,7 @@
 #include "spdlog/async.h"
 
 std::atomic<bool> Logger::initialized_{false};
+spdlog::sink_ptr Logger::file_sink_;
 
 bool Logger::init(const LogConfig& config) {
     if (initialized_.exchange(true)) {
@@ -25,6 +27,7 @@ bool Logger::init(const LogConfig& config) {
         auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
             config.file_path, max_size, config.max_files);
         file_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
+        file_sink_ = file_sink;
         sinks.push_back(file_sink);
     }
 
@@ -47,6 +50,9 @@ bool Logger::init(const LogConfig& config) {
     
     setLevel(config.log_level);
 
+    // 覆盖初始化前已注册的 logger（同一 registry 内的第三方库日志）
+    attachToRegisteredLoggers();
+
     if (config.enable_file) {
         LOG_INFO("Logger initialized with file output: {}", config.file_path);
     }
@@ -59,7 +65,22 @@ bool Logger::init(const LogConfig& config) {
 
 void Logger::shutdown() {
     spdlog::shutdown();
+    file_sink_.reset();
     initialized_.store(false);
+}
+
+void Logger::attachToRegisteredLoggers() {
+    if (!file_sink_) return;
+
+    // apply_all 遍历的是共享 registry（spdlog 动态库中的实例），
+    // 因此 DVS SDK 用 spdlog::stdout_color_mt 创建的具名 logger 也会被覆盖。
+    spdlog::apply_all([](std::shared_ptr<spdlog::logger> l) {
+        if (!l || l->name() == "video_streamer") return;  // 默认 logger 已有该 sink
+        auto &sinks = l->sinks();
+        if (std::find(sinks.begin(), sinks.end(), file_sink_) == sinks.end()) {
+            sinks.push_back(file_sink_);
+        }
+    });
 }
 
 void Logger::setLevel(const std::string& level) {

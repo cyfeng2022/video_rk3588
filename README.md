@@ -806,13 +806,17 @@ VideoCapture::CaptureLoop  ──┐
 DvsCapture::CaptureLoop   ──┘                            │
                                                         ↓
                                           MonitorThread: 每秒检查
-                                          任一路超时 → reboot()
+                                          任一路超时 → 投递恢复队列
+                                                        ↓
+                                          RecoverThread: Stop → Prepare → StartSources
+                                          连续失败 soft_reboot_limit 次 → reboot()
 ```
 
 1. 每路摄像头注册到 WatchdogManager，获得独立时间戳
 2. 每产出一帧调用 `Feed()` 更新该路时间戳
-3. 监控线程每秒检查所有注册的流
-4. 任一路超过 `timeout_seconds` 未喂狗 → 触发系统 `reboot()`
+3. 监控线程每秒检查所有注册的流，只负责发现超时并投递任务，不阻塞其它通道
+4. 恢复线程重建超时通道（不同通道可并行，同名通道不重复入队）
+5. 单通道连续恢复失败达到 `soft_reboot_limit` 次 → 触发系统 `reboot()`
 
 ### 配置
 
@@ -836,9 +840,17 @@ DvsCapture::CaptureLoop   ──┘                            │
 
 ### 日志标识
 
-正常运行时无看门狗日志输出。触发复位前日志：
+正常运行时无看门狗日志输出。触发恢复时依次可见：
+
 ```
-[error] [watchdog] stream 'usb_camera' timeout (no data for >10s), triggering system reboot!
+[warn] [watchdog] stream 'usb_camera' timeout, attempting soft recover (1/3)
+[info] [watchdog] stream 'usb_camera' soft recover succeeded
+```
+
+连续恢复失败后才会升级为整机重启：
+
+```
+[error] [watchdog] stream 'usb_camera' timeout, soft recover exhausted (3/3), triggering system reboot!
 ```
 
 ---

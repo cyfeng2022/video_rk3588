@@ -84,6 +84,13 @@ if(HAVE_DVSENSE)
     list(APPEND SOURCES src/DvsenseSdkAdapter.cpp)
 endif()
 
+# === spdlog：必须使用系统 libspdlog（与 DVS SDK 共用同一 registry）===
+# DVS 动态库内部用 libspdlog.so 的 registry；若本程序用 header-only 自带的
+# spdlog，会出现两份互不相通的 registry，DVS 日志无法写入我们的日志文件。
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SPDLOG REQUIRED IMPORTED_TARGET spdlog)
+message(STATUS "spdlog: system libspdlog (shared with DVS SDK)")
+
 # === GStreamer 可选依赖（用于 GstSender 后端）===
 # 检测到 gstreamer-1.0 + gstreamer-app-1.0 时启用 -DHAVE_GSTREAMER
 # 未安装时 GstSender.cpp 退化为 stub，仍可编译，仅 gst 后端不可用
@@ -115,6 +122,7 @@ add_executable(video_pipeline ${SOURCES})
 
 # === 链接库 ===
 target_link_libraries(video_pipeline
+    PkgConfig::SPDLOG
     ${RKRGA_LIB}
     ${RKMPP_LIB}
     ${RKNN_LIB}

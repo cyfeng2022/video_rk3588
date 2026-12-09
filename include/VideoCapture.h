@@ -114,35 +114,25 @@ private:
     int     select_timeout_ms_  = 200;        // V4L2 select 超时(ms)
     int     reconnect_delay_s_  = 2;         // 重连基础延迟(s)，实际 = base + 已重试次数
 
-    // MMAP 缓冲区（RAII：析构自动 close dma_fd 和 munmap）
-    struct V4l2Buffer {
-        void*   start   = nullptr;
-        size_t  length  = 0;
-        int     dma_fd  = -1;   // 导出的 dma-buf fd
-        ~V4l2Buffer() {
-            if (dma_fd >= 0) { ::close(dma_fd); dma_fd = -1; }
+    // V4L2 buffer 底层资源（导出的 dma-buf fd + mmap 区域）
+    // 用 shared_ptr 共享所有权：VideoCapture 与在途的 DmaBuffer 可能同时引用同一 buffer，
+    // 只有最后一个引用释放时才 close(fd) + munmap。
+    // 既避免重建/停止时提前释放仍在使用的资源（use-after-free），
+    // 也避免没有在途帧时把 fd 漏掉（dma-buf/CMA 泄漏）。
+    struct BufferHandle {
+        int    fd     = -1;
+        void*  start  = nullptr;
+        size_t length = 0;
+        ~BufferHandle() {
+            if (fd >= 0) { ::close(fd); fd = -1; }
             if (start != nullptr && start != MAP_FAILED) {
                 ::munmap(start, length);
                 start = nullptr;
             }
         }
-        // 移动语义（避免拷贝导致重复释放）
-        V4l2Buffer() = default;
-        V4l2Buffer(V4l2Buffer&& o) noexcept
-            : start(o.start), length(o.length), dma_fd(o.dma_fd) {
-            o.start = nullptr; o.length = 0; o.dma_fd = -1;
-        }
-        V4l2Buffer& operator=(V4l2Buffer&& o) noexcept {
-            if (this != &o) {
-                if (dma_fd >= 0) ::close(dma_fd);
-                if (start != nullptr && start != MAP_FAILED) ::munmap(start, length);
-                start = o.start; length = o.length; dma_fd = o.dma_fd;
-                o.start = nullptr; o.length = 0; o.dma_fd = -1;
-            }
-            return *this;
-        }
-        V4l2Buffer(const V4l2Buffer&) = delete;
-        V4l2Buffer& operator=(const V4l2Buffer&) = delete;
+    };
+    struct V4l2Buffer {
+        std::shared_ptr<BufferHandle> handle;   // 空表示该槽位未初始化
     };
     std::vector<V4l2Buffer> buffers_;
     static constexpr int kBufferCount = 4;

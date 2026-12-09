@@ -67,8 +67,10 @@ class BlockingQueue {
 public:
     explicit BlockingQueue(size_t cap = 4) : capacity_(cap), stopped_(false) {}
 
-    // 入队，队列满时阻塞；返回 false 表示队列已停止
-    bool Push(T item, int timeout_ms = -1) {
+    // 入队，队列满时阻塞；返回 false 表示队列已停止或等待超时。
+    // 采用右值引用：仅在成功入队时才移动 item，失败时 item 保持原状，
+    // 调用方可以安全重试（按值传参会在进入函数前就完成移动，超时后数据已丢失）。
+    bool Push(T&& item, int timeout_ms = -1) {
         std::unique_lock<std::mutex> lk(mtx_);
         if (timeout_ms < 0) {
             cv_not_full_.wait(lk, [this]{ return q_.size() < capacity_ || stopped_; });

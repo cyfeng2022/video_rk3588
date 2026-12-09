@@ -7,9 +7,11 @@ Wants=network-online.target
 # （软重启无法复位 USB 固件，只有断电或端口复位才行）。
 # 原 60s/3次 会让服务过早进入 failed 而停止自动恢复，日志里 7 分钟、
 # 4 分钟的空档就是这么来的——本可自动重试，却被迫人工介入。
-# 改为 5 分钟内最多 12 次，给硬件足够恢复窗口；真正的死循环仍会被限制。
-StartLimitIntervalSec=300
-StartLimitBurst=12
+# RestartSec=30 + Burst=20：快速崩溃时约 10 分钟内最多重试 20 次再进 failed；
+# 设备未就绪时每轮还含 30s 枚举等待，重试更稀疏，可持续更久。
+# Interval 必须 >= 预期覆盖时长，否则滑动窗口内永远凑不够 Burst，限制形同虚设。
+StartLimitIntervalSec=900
+StartLimitBurst=20
 
 [Service]
 Type=simple
@@ -49,7 +51,7 @@ StandardOutput=append:/home/firefly/dvsense/video_pipeline/build/logs/service.lo
 StandardError=append:/home/firefly/dvsense/video_pipeline/build/logs/service.log
 
 Restart=always
-RestartSec=10
+RestartSec=30
 
 # 降低被 OOM killer 误杀的概率（推流进程是核心服务）
 OOMScoreAdjust=-500

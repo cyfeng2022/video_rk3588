@@ -1,13 +1,14 @@
 /*
  * WatchdogManager.h - 看门狗管理器
  *
- * 功能：监控所有摄像头数据流，任一路超时无数据即触发系统复位。
+ * 功能：监控所有摄像头数据流，任一路超时无数据时按"通道软恢复 → 整机重启"分级处理。
  *
  * 工作原理：
  *   1. 每路摄像头注册到 WatchdogManager，获得独立的时间戳
  *   2. 摄像头每产出一帧调用 Feed()，更新该路时间戳
- *   3. 监控线程每秒检查所有注册的流
- *   4. 任一路超过 timeout_seconds 未喂狗 → 触发系统 reboot
+ *   3. 监控线程每秒检查所有注册的流，超时后把通道投递给恢复线程
+ *   4. 恢复线程重建该通道；连续失败达到 soft_reboot_limit 次才触发系统 reboot
+ *      （恢复在独立线程执行，一路重建不会阻塞其它通道的超时检测）
  *
  * 硬件看门狗（可选）：
  *   打开 /dev/watchdog0，定期写入 'V' 喂狗
@@ -19,7 +20,9 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <deque>
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -87,11 +90,20 @@ public:
 
 private:
     void MonitorLoop();
+    void RecoverLoop();   // 异步通道恢复 worker（避免 MonitorLoop 被耗时重建阻塞）
     void FeedHwWatchdog();
 
     WatchdogConfig    cfg_;
     std::atomic<bool> running_{false};
     std::thread       thread_;
+
+    // 异步恢复：MonitorLoop 只负责发现超时并投递任务，恢复动作在独立线程执行。
+    // 这样一路重建（可达数秒~数十秒）不会阻塞其它通道的超时检测。
+    std::thread                  recover_thread_;
+    std::condition_variable      recover_cv_;
+    std::deque<std::string>      recover_queue_;   // 待恢复通道（恢复中不重复入队）
+    std::unordered_set<std::string> recovering_;   // 正在恢复中的通道
+    bool                         recover_stop_ = false;
 
     // 各路最后喂狗时间
     std::mutex  mtx_;

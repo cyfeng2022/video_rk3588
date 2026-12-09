@@ -44,27 +44,35 @@ private:
     // 获取一个空闲的目标 buffer
     std::shared_ptr<DmaBuffer> AcquireDstBuffer();
 
+    // 首次需要回退时才分配 fallback buffer（避免常驻占用 CMA）
+    bool EnsureFallback();
+
     FrameInfo               out_info_;      // 输出帧信息
     int                     pool_size_ = 4;
     size_t                  dst_buf_size_ = 0;
 
-    // 目标 buffer 池（预分配，循环复用）
-    std::mutex              pool_mtx_;
-    std::vector<int>        free_pool_;     // 空闲 dma-buf fd 列表
+    // 目标 buffer 池：用 shared_ptr 持有，保证在途 DmaBuffer 晚于转换器析构时
+    // deleter 仍能安全归还 fd（deleter 按值捕获该池，而非 this）
+    struct FdPool;
+    std::shared_ptr<FdPool> pool_;
 
     // 回退源 buffer：当 importbuffer_fd 失败时（如 USB 摄像头非 CMA 内存），
     // mmap 源 dma-buf → memcpy 到此 CMA buffer → 重新 import
     int                     fallback_fd_  = -1;
     void*                   fallback_ptr_ = nullptr;
     size_t                  fallback_size_ = 0;
+    bool                    fallback_failed_ = false;  // 惰性分配失败后不再重试
 
     // 错误统计（用于日志降频，避免刷屏）
     uint64_t                import_fail_count_ = 0;
     uint64_t                no_buf_count_ = 0;
+    uint64_t                unknown_fmt_count_ = 0;   // 不支持的源格式
+    uint64_t                copy_trunc_count_ = 0;    // fallback 拷贝被截断
 
     // 性能统计
     uint64_t                stat_convert_us = 0;  // RGA 转换累计耗时
     uint64_t                stat_frames = 0;       // 处理帧数
+    uint64_t                stat_fallback_frames = 0; // 本窗口走回退的帧数
     std::chrono::steady_clock::time_point stat_last_;
 
     std::thread             thread_;

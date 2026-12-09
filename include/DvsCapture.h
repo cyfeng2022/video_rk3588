@@ -154,9 +154,9 @@ public:
     void SetConfig(const DvsConfig& cfg);
 
     // 配置重连/超时参数（Open 前调用，可选；缺省用内置默认值）
-    //   strategy           : "sdk"(SDK 级重连) 或 "reboot"(检测到断连直接系统重启)
+    //   strategy           : "auto"/"sdk"(源内自愈) 或 "reboot"(检测到断连直接系统重启)
     //   no_event_threshold : 连续无事件帧数阈值，超过触发重连
-    //   max_reconnect      : 最大 SDK 重连次数（strategy="reboot" 时不生效）
+    //   max_reconnect      : 源内自愈次数上限（超过则退出线程，交由 watchdog 重建）
     //   reconnect_delay_s  : 重连基础延迟(s)（strategy="reboot" 时不生效）
     void SetReconnectParams(const std::string& strategy, int no_event_threshold,
                             int max_reconnect, int reconnect_delay_s) {

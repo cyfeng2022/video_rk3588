@@ -173,6 +173,10 @@ bool DvsenseSdkAdapter::Open(int& out_width, int& out_height) {
     }
     LOG_INFO("Dvsense camera warmup complete");
 
+    // DVS 内部使用系统 libspdlog 的具名 logger，这里把我们的文件 sink 挂上去，
+    // 让它的日志也写入同一个 video_streamer.log（重复调用安全）
+    Logger::attachToRegisteredLoggers();
+
     // 6. 开始录制（必须在 start() 之后，预热之后确保录制稳定数据）
     if (record_enabled_ && !record_path_.empty()) {
         // 追加时间戳避免覆盖：path_YYYYMMDD_HHMMSS.raw

@@ -5,9 +5,8 @@
 #include "MPPEncoder.h"
 #include "Logger.h"
 
-#include <cstdlib>
-#include <cstring>
-#include <cstdio>
+#include <chrono>
+#include <thread>
 
 #include "rk_mpi.h"
 #include "mpp_buffer.h"
@@ -17,15 +16,15 @@
 #include "rk_venc_cmd.h"
 #include "rk_venc_cfg.h"
 #include "rk_mpi_cmd.h"
-#include "mpp_log.h"
 
 MPPEncoder::MPPEncoder() {}
 
 MPPEncoder::~MPPEncoder() {
     Stop();
-    if (buf_group_) mpp_buffer_group_put(buf_group_);
-    if (enc_cfg_)   mpp_enc_cfg_deinit(enc_cfg_);
-    if (ctx_)       mpp_destroy(ctx_);
+    // 先销毁 MPP 上下文（会回收编码器持有的帧引用），再释放缓存中的导入 buffer
+    if (ctx_)     mpp_destroy(ctx_);
+    if (enc_cfg_) mpp_enc_cfg_deinit(enc_cfg_);
+    ReleaseBufferCache();
 }
 
 bool MPPEncoder::Init(const EncoderConfig& cfg) {
@@ -42,41 +41,31 @@ bool MPPEncoder::Init(const EncoderConfig& cfg) {
     // 1. 创建 MPP 上下文
     ret = mpp_create(&ctx_, &mpi_);
     if (ret != MPP_OK) {
-        LOG_ERROR("mpp_create failed: {}", ret);
+        LOG_ERROR("[{}] mpp_create failed: {}", log_tag_, ret);
         return false;
     }
 
     // 2. 初始化为 H.264 编码器
     ret = mpp_init(ctx_, MPP_CTX_ENC, MPP_VIDEO_CodingAVC);
     if (ret != MPP_OK) {
-        LOG_ERROR("mpp_init ENC AVC failed: {}", ret);
+        LOG_ERROR("[{}] mpp_init ENC AVC failed: {}", log_tag_, ret);
         return false;
     }
 
     // 3. 配置编码参数
     if (!ConfigureEncoder()) return false;
 
-    // 4. 创建 buffer group（用于 import 外部 dma-buf）
-    ret = mpp_buffer_group_get_internal(&buf_group_, MPP_BUFFER_TYPE_ION);
-    if (ret != MPP_OK) {
-        LOG_ERROR("mpp_buffer_group_get failed: {}", ret);
-        return false;
-    }
-
-    mpp_log("MPP H.264 encoder initialized: %dx%d@%d %dkbps",
-            cfg.width, cfg.height, cfg.fps, cfg.bitrate / 1000);
+    LOG_INFO("[{}] MPP H.264 encoder initialized: {}x{}@{} {}kbps",
+             log_tag_, cfg.width, cfg.height, cfg.fps, cfg.bitrate / 1000);
     return true;
 }
 
 bool MPPEncoder::ConfigureEncoder() {
     MPP_RET ret = mpp_enc_cfg_init(&enc_cfg_);
     if (ret != MPP_OK) {
-        LOG_ERROR("mpp_enc_cfg_init failed");
+        LOG_ERROR("[{}] mpp_enc_cfg_init failed", log_tag_);
         return false;
     }
-
-    // 默认配置
-    mpi_->control(ctx_, MPP_ENC_SET_CFG, enc_cfg_);
 
     // === prep: 图像准备配置 ===
     mpp_enc_cfg_set_s32(enc_cfg_, "prep:width", cfg_.width);
@@ -86,7 +75,7 @@ bool MPPEncoder::ConfigureEncoder() {
     mpp_enc_cfg_set_s32(enc_cfg_, "prep:format", (RK_S32)MPP_FMT_YUV420SP);
 
     // === rc: 码率控制配置 ===
-    mpp_enc_cfg_set_s32(enc_cfg_, "rc:mode", cfg_.rc_mode);  // 0=VBR, 1=CBR, 2=FIXQP
+    mpp_enc_cfg_set_s32(enc_cfg_, "rc:mode", cfg_.rc_mode);  // 0=VBR, 1=CBR, 2=FIXQP, 3=AVBR
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:fps_in_flex", 0);
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:fps_in_num", cfg_.fps);
     mpp_enc_cfg_set_s32(enc_cfg_, "rc:fps_in_denorm", 1);
@@ -138,26 +127,26 @@ bool MPPEncoder::ConfigureEncoder() {
     mpp_enc_cfg_set_s32(enc_cfg_, "codec:type", MPP_VIDEO_CodingAVC);
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:profile", cfg_.profile);
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:level", cfg_.level);
-    mpp_enc_cfg_set_s32(enc_cfg_, "h264:cabac_en", 1);
+    // Baseline(66) 不支持 CABAC，与 trans8x8 同理需按 profile 判断
+    mpp_enc_cfg_set_s32(enc_cfg_, "h264:cabac_en", (cfg_.profile > 66) ? 1 : 0);
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:cabac_idc", 0);
     // transform8x8 仅 High profile(100) 支持；Main(77)/Baseline(66) 下设置会被 MPP 判为非法并强制改回 0
     mpp_enc_cfg_set_s32(enc_cfg_, "h264:trans8x8", (cfg_.profile >= 100) ? 1 : 0);
 
-    if (cfg_.low_latency) {
-        // 低延迟：无 B 帧，仅 I/P
-        mpp_enc_cfg_set_s32(enc_cfg_, "h264:qp_init", cfg_.qp_init);
-    }
-
-    // 应用配置
+    // 应用配置（只应用一次，避免中间态配置覆盖）
     ret = mpi_->control(ctx_, MPP_ENC_SET_CFG, enc_cfg_);
     if (ret != MPP_OK) {
-        LOG_ERROR("MPP_ENC_SET_CFG failed: {}", ret);
+        LOG_ERROR("[{}] MPP_ENC_SET_CFG failed: {}", log_tag_, ret);
         return false;
     }
 
     // === 设置 header 输出模式：每个 IDR 帧自带 SPS/PPS（便于实时流接入）===
     MppEncHeaderMode header_mode = MPP_ENC_HEADER_MODE_EACH_IDR;
-    mpi_->control(ctx_, MPP_ENC_SET_HEADER_MODE, &header_mode);
+    ret = mpi_->control(ctx_, MPP_ENC_SET_HEADER_MODE, &header_mode);
+    if (ret != MPP_OK) {
+        LOG_WARN("[{}] MPP_ENC_SET_HEADER_MODE failed: {} (SPS/PPS may not repeat per IDR)",
+                 log_tag_, ret);
+    }
 
     return true;
 }
@@ -168,10 +157,20 @@ void MPPEncoder::ForceKeyFrame() {
 
 bool MPPEncoder::Start(BlockingQueue<Frame>* in_queue,
                        BlockingQueue<EncPacket>* out_queue) {
+    if (!in_queue || !out_queue) {
+        LOG_ERROR("[{}] invalid queues for encoder start", log_tag_);
+        return false;
+    }
     in_queue_ = in_queue;
     out_queue_ = out_queue;
     running_ = true;
-    thread_ = std::thread(&MPPEncoder::EncodeLoop, this);
+    try {
+        thread_ = std::thread(&MPPEncoder::EncodeLoop, this);
+    } catch (const std::exception& e) {
+        running_ = false;
+        LOG_ERROR("[{}] failed to start encoder thread: {}", log_tag_, e.what());
+        return false;
+    }
     return true;
 }
 
@@ -212,6 +211,124 @@ static bool IsIdrFrame(const uint8_t* data, size_t size) {
     return false;
 }
 
+MppBuffer MPPEncoder::GetImportedBuffer(int fd, size_t size) {
+    auto it = buf_cache_.find(fd);
+    if (it != buf_cache_.end()) return it->second;
+
+    MppBufferInfo buf_info{};
+    buf_info.type = MPP_BUFFER_TYPE_EXT_DMA;
+    buf_info.fd   = fd;
+    buf_info.size = size;
+    buf_info.ptr  = nullptr;
+
+    MppBuffer mpp_buf = nullptr;
+    if (mpp_buffer_import(&mpp_buf, &buf_info) != MPP_OK || mpp_buf == nullptr) {
+        return nullptr;
+    }
+    // 缓存持有一份引用，Stop 后统一 put
+    buf_cache_.emplace(fd, mpp_buf);
+    return mpp_buf;
+}
+
+void MPPEncoder::ReleaseBufferCache() {
+    for (auto& kv : buf_cache_) {
+        if (kv.second) mpp_buffer_put(kv.second);
+    }
+    buf_cache_.clear();
+}
+
+bool MPPEncoder::EmitPacket(MppPacket packet, uint64_t fallback_pts) {
+    void*  data_ptr = mpp_packet_get_pos(packet);
+    size_t data_len = mpp_packet_get_length(packet);
+
+    if (!data_ptr || data_len == 0) {
+        // 无载荷（如纯 EOS 包），直接释放
+        mpp_packet_deinit(&packet);
+        return true;
+    }
+
+    EncPacket pkt;
+    // 零拷贝：直接引用 MPP 输出缓冲，由 shared_ptr 的 deleter 负责归还 packet。
+    // 注意所有权已转移，调用方不可再 mpp_packet_deinit。
+    pkt.data = std::shared_ptr<uint8_t>(
+        (uint8_t*)data_ptr,
+        [packet](uint8_t*) {
+            MppPacket p = packet;
+            mpp_packet_deinit(&p);
+        });
+    pkt.size = data_len;
+    // PTS 以 packet 自身为准：MPP 异步输出，packet 可能属于上一帧，
+    // 不能用当前提交帧的 pts 覆盖。
+    RK_S64 pts = mpp_packet_get_pts(packet);
+    pkt.pts = (pts > 0) ? (uint64_t)pts : fallback_pts;
+    pkt.keyframe = IsIdrFrame((const uint8_t*)data_ptr, data_len);
+
+    // 编码输出不允许丢包：任意丢弃 P 帧会破坏整个 GOP 的参考链，
+    // 接收端花屏直到下一个 IDR。队列满时背压等待，由上游
+    // RGA/采集端丢未编码原始帧（不破坏码流合法性）。
+    // Push 采用右值引用语义：失败时不移动 pkt，可安全重试。
+    int wait_ms = 0;
+    while (running_ && !out_queue_->IsStopped()) {
+        if (out_queue_->Push(std::move(pkt), 200)) {
+            return true;
+        }
+        wait_ms += 200;
+        stat_backpressure_us_ += 200000;
+        if (wait_ms % 5000 == 0) {
+            LOG_WARN("[{}] encoder output queue full for {}ms, backpressure",
+                     log_tag_, wait_ms);
+        }
+    }
+    // pkt 析构 -> shared_ptr deleter 归还 MPP packet
+    return false;
+}
+
+void MPPEncoder::FlushEncoder() {
+    // 编码是异步的，直接转发 EOS 会丢掉在途帧；先送 EOS 帧再排空 packet
+    MppFrame eos_frame = nullptr;
+    if (mpp_frame_init(&eos_frame) != MPP_OK) {
+        LOG_WARN("[{}] flush: mpp_frame_init failed", log_tag_);
+        return;
+    }
+    mpp_frame_set_eos(eos_frame, 1);
+    MPP_RET ret = mpi_->encode_put_frame(ctx_, eos_frame);
+    mpp_frame_deinit(&eos_frame);
+    if (ret != MPP_OK) {
+        LOG_WARN("[{}] flush: encode_put_frame(eos) failed: {}", log_tag_, ret);
+        return;
+    }
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    int empty_polls = 0;
+    while (running_ && std::chrono::steady_clock::now() < deadline) {
+        MppPacket packet = nullptr;
+        if (mpi_->encode_get_packet(ctx_, &packet) != MPP_OK || packet == nullptr) {
+            // 连续 500ms 无输出视为已排空
+            if (++empty_polls >= 100) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        empty_polls = 0;
+
+        bool is_eos = mpp_packet_get_eos(packet) != 0;
+        if (!EmitPacket(packet, 0)) break;  // packet 所有权已转移
+        if (is_eos) break;
+    }
+}
+
+void MPPEncoder::PushEosPacket() {
+    EncPacket pkt;
+    pkt.eos = true;
+    int wait_ms = 0;
+    while (running_ && !out_queue_->IsStopped() && wait_ms < 2000) {
+        if (out_queue_->Push(std::move(pkt), 200)) return;
+        wait_ms += 200;
+    }
+    if (wait_ms >= 2000) {
+        LOG_WARN("[{}] EOS push timed out, downstream may be stalled", log_tag_);
+    }
+}
+
 void MPPEncoder::EncodeLoop() {
     // SPS/PPS 已通过 HEADER_MODE_EACH_IDR 内嵌于每个 IDR 帧，无需单独发送
     stat_last_ = std::chrono::steady_clock::now();
@@ -222,9 +339,8 @@ void MPPEncoder::EncodeLoop() {
             continue;  // 超时，重新检查 running_
         }
         if (frame.eos) {
-            EncPacket pkt;
-            pkt.eos = true;
-            out_queue_->Push(std::move(pkt));
+            FlushEncoder();
+            PushEosPacket();
             break;
         }
 
@@ -233,25 +349,47 @@ void MPPEncoder::EncodeLoop() {
             mpi_->control(ctx_, MPP_ENC_SET_IDR_FRAME, nullptr);
         }
 
-        auto enc_t0 = std::chrono::steady_clock::now();
-
-        // 1. 导入 dma-buf 到 MPP（零拷贝）
-        MppBufferInfo buf_info{};
-        buf_info.type = MPP_BUFFER_TYPE_EXT_DMA;
-        buf_info.fd   = frame.buf->fd;
-        buf_info.size = frame.buf->size;
-        buf_info.ptr  = nullptr;
-
-        MppBuffer mpp_buf = nullptr;
-        MPP_RET ret = mpp_buffer_import(&mpp_buf, &buf_info);
-        if (ret != MPP_OK || mpp_buf == nullptr) {
-            LOG_ERROR("mpp_buffer_import failed: {}", ret);
+        // 输入帧校验：坏帧直接丢弃，避免把非法数据送进编码器
+        if (!frame.buf || frame.buf->fd < 0 ||
+            frame.info.format != PixelFmt::NV12 ||
+            frame.info.width  != frame_info_.width  ||
+            frame.info.height != frame_info_.height ||
+            frame.info.stride_w != frame_info_.stride_w ||
+            frame.info.stride_h != frame_info_.stride_h) {
+            if (++invalid_frame_count_ <= 3 || invalid_frame_count_ % 100 == 0) {
+                LOG_WARN("[{}] invalid input frame dropped (count={}, fmt={}, "
+                         "size={}x{}, stride={}x{})",
+                         log_tag_, invalid_frame_count_,
+                         static_cast<int>(frame.info.format),
+                         frame.info.width, frame.info.height,
+                         frame.info.stride_w, frame.info.stride_h);
+            }
             continue;
         }
 
+        // 1. 导入 dma-buf 到 MPP（按 fd 缓存，仅首次真正 import）
+        auto import_t0 = std::chrono::steady_clock::now();
+        MppBuffer mpp_buf = GetImportedBuffer(frame.buf->fd, frame.buf->size);
+        auto import_t1 = std::chrono::steady_clock::now();
+        if (!mpp_buf) {
+            if (++import_fail_count_ <= 3 || import_fail_count_ % 100 == 0) {
+                LOG_ERROR("[{}] mpp_buffer_import failed (fd={}, count={})",
+                          log_tag_, frame.buf->fd, import_fail_count_);
+            }
+            continue;
+        }
+        stat_import_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+            import_t1 - import_t0).count();
+
+        auto enc_t0 = std::chrono::steady_clock::now();
+        uint64_t bp_before = stat_backpressure_us_;
+
         // 2. 构造编码输入帧
         MppFrame mpp_frame = nullptr;
-        mpp_frame_init(&mpp_frame);
+        if (mpp_frame_init(&mpp_frame) != MPP_OK) {
+            LOG_ERROR("[{}] mpp_frame_init failed", log_tag_);
+            continue;
+        }
         mpp_frame_set_width(mpp_frame, frame_info_.width);
         mpp_frame_set_height(mpp_frame, frame_info_.height);
         mpp_frame_set_hor_stride(mpp_frame, frame_info_.stride_w);
@@ -262,56 +400,26 @@ void MPPEncoder::EncodeLoop() {
         mpp_frame_set_buf_size(mpp_frame, frame.buf->size);
 
         // 3. 异步提交编码（非阻塞，硬件在后台编码）
-        ret = mpi_->encode_put_frame(ctx_, mpp_frame);
+        MPP_RET ret = mpi_->encode_put_frame(ctx_, mpp_frame);
         mpp_frame_deinit(&mpp_frame);  // put 后编码器持有自己的引用，可安全释放
         if (ret != MPP_OK) {
-            LOG_ERROR("encode_put_frame failed: {}", ret);
-            mpp_buffer_put(mpp_buf);
+            LOG_ERROR("[{}] encode_put_frame failed: {}", log_tag_, ret);
             continue;
         }
 
         // 4. 获取编码结果（循环获取，处理一帧可能输出多个 packet 的情况）
         MppPacket packet = nullptr;
         while (mpi_->encode_get_packet(ctx_, &packet) == MPP_OK && packet != nullptr) {
-            void*  data_ptr = mpp_packet_get_pos(packet);
-            size_t data_len = mpp_packet_get_length(packet);
-
-            if (data_ptr && data_len > 0) {
-                // 拷贝码流数据（packet 会被释放，需拷贝出来）
-                // SPS/PPS 已内嵌于 IDR 帧（HEADER_MODE_EACH_IDR），无需单独发送
-                EncPacket pkt;
-                pkt.data = std::shared_ptr<uint8_t>(
-                    (uint8_t*)std::malloc(data_len),
-                    [](uint8_t* p) { std::free(p); });
-                std::memcpy(pkt.data.get(), data_ptr, data_len);
-                pkt.size = data_len;
-                pkt.pts  = frame.pts;
-                pkt.keyframe = IsIdrFrame((const uint8_t*)data_ptr, data_len);
-
-                // 编码输出不允许丢包：任意丢弃 P 帧会破坏整个 GOP 的参考链，
-                // 接收端花屏直到下一个 IDR。队列满时背压等待，由上游
-                // RGA/采集端丢未编码原始帧（不破坏码流合法性）。
-                // Push 超时返回 false 时 pkt 未被移动，可安全重试；
-                // running_/IsStopped 保证 Stop() 能打断等待（<=200ms）。
-                int wait_ms = 0;
-                while (running_ && !out_queue_->IsStopped() &&
-                       !out_queue_->Push(std::move(pkt), 200)) {
-                    wait_ms += 200;
-                    if (wait_ms % 5000 == 0) {
-                        LOG_WARN("[{}] encoder output queue full for {}ms, backpressure",
-                                 log_tag_, wait_ms);
-                    }
-                }
-            }
-            mpp_packet_deinit(&packet);
+            bool ok = EmitPacket(packet, frame.pts);  // 所有权转移给 EncPacket
             packet = nullptr;
+            if (!ok) break;
         }
 
-        // 5. 释放 buffer（编码已完成）
-        mpp_buffer_put(mpp_buf);
-
         auto enc_t1 = std::chrono::steady_clock::now();
-        stat_encode_us_ += std::chrono::duration_cast<std::chrono::microseconds>(enc_t1 - enc_t0).count();
+        uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            enc_t1 - enc_t0).count();
+        uint64_t bp_us = stat_backpressure_us_ - bp_before;
+        stat_encode_us_ += (elapsed_us > bp_us) ? (elapsed_us - bp_us) : 0;
         stat_frames_++;
 
         // 每3秒输出耗时统计
@@ -319,12 +427,16 @@ void MPPEncoder::EncodeLoop() {
         if (now - stat_last_ >= std::chrono::seconds(3)) {
             double elapsed_s = std::chrono::duration<double>(now - stat_last_).count();
             if (elapsed_s <= 0.0) elapsed_s = 3.0;
-            LOG_INFO("[{}] MPP stats: {:.1f} fps, encode={}ms (avg={}us/frame)",
-                     log_tag_, stat_frames_ / elapsed_s,
-                     stat_encode_us_ / 1000.0,
-                     stat_frames_ > 0 ? stat_encode_us_ / stat_frames_ : 0);
+            uint64_t frames = stat_frames_;
+            LOG_INFO("[{}] MPP stats: {:.1f} fps, import={}us, encode={}us, backpressure={}ms",
+                     log_tag_, frames / elapsed_s,
+                     frames > 0 ? stat_import_us_ / frames : 0,
+                     frames > 0 ? stat_encode_us_ / frames : 0,
+                     stat_backpressure_us_ / 1000);
             stat_frames_ = 0;
             stat_encode_us_ = 0;
+            stat_import_us_ = 0;
+            stat_backpressure_us_ = 0;
             stat_last_ = now;
         }
     }

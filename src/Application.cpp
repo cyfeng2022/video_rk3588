@@ -421,12 +421,14 @@ bool Application::CreatePipelines() {
         // 用 wait_for 做超时检测,避免 camera_->start() 卡死时永久阻塞
         auto status = futures[i].wait_for(std::chrono::seconds(PREPARE_TIMEOUT_SEC));
         if (status == std::future_status::timeout) {
-            LOG_ERROR("[{}] pipeline prepare timed out ({}s), SDK may be stuck - "
-                      "try killall video_pipeline and replug USB",
+            // 双路缺一不可：Prepare 卡死时继续等待没有业务价值。
+            // std::async 线程无法取消，返回时 future 析构仍会阻塞，
+            // 因此直接落盘日志后退出进程，交给 systemd 重启。
+            LOG_ERROR("[{}] pipeline prepare timed out ({}s), SDK stuck - exiting process "
+                      "to let systemd restart",
                       prepared[i].name, PREPARE_TIMEOUT_SEC);
-            prepared[i].ok = false;
-            any_failed = true;
-            // 注意:future 仍 valid,析构时 async 线程会被强制清理
+            Logger::shutdown();
+            std::_Exit(1);
         } else {
             prepared[i].ok = futures[i].get();
             if (!prepared[i].ok) any_failed = true;
@@ -510,20 +512,12 @@ bool Application::CreatePipelines() {
 }
 
 // 软件恢复：重启指定通道（Stop → Prepare → StartSources）
-// 加锁保护：防止 Watchdog 与主线程并发访问 pipelines_，防止对同一通道重入
+// 并发设计：
+//   - channels_mutex_ 只保护槽位与重入集合，不覆盖耗时的 Stop/Prepare
+//   - 同名通道由 restarting_channels_ 防重入；不同通道可并行恢复
+//   - Shutdown 设置 shutting_down_ 后等待 restarts_inflight_ 归零
 bool Application::RestartChannel(const std::string& name) {
-    LOG_WARN("[{}] soft recover: stopping and restarting channel", name);
-
-    // 加锁：保护 pipelines_ 读写 + 防止同一通道并发重入
-    std::lock_guard<std::mutex> lk(channels_mutex_);
-
-    // 防重入：如果该通道正在重启中，直接返回失败
-    if (restarting_channels_.count(name) > 0) {
-        LOG_WARN("[{}] soft recover: already in progress, skip", name);
-        return false;
-    }
-
-    // 找到对应的通道索引
+    // 通道配置在启动后只读，无需加锁
     size_t idx = 0;
     bool found = false;
     for (size_t i = 0; i < config_.channels.size(); ++i) {
@@ -535,22 +529,6 @@ bool Application::RestartChannel(const std::string& name) {
     }
     if (!found) {
         LOG_ERROR("[{}] soft recover: channel not found in config", name);
-        return false;
-    }
-
-    // 按通道名定位 Pipeline 槽位。
-    // 注意：槽位里的指针允许为空 —— 上一次重建失败后槽位就是空的，
-    // 这里必须仍能命中并按"从头重建"处理，否则后续重试会永远报
-    // "pipeline instance not found"，3 次重试退化成 1 次即升级重启。
-    size_t slot = pipelines_.size();
-    for (size_t i = 0; i < pipeline_names_.size(); ++i) {
-        if (pipeline_names_[i] == name) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == pipelines_.size()) {
-        LOG_ERROR("[{}] soft recover: pipeline instance not found", name);
         return false;
     }
 
@@ -580,19 +558,68 @@ bool Application::RestartChannel(const std::string& name) {
                   "(Stop() will join the capture thread)", name, elapsed);
     }
 
-    // 标记正在重启，防止重入
-    restarting_channels_.insert(name);
+    // 短锁：只做槽位定位、重入标记与旧实例摘除
+    size_t slot = 0;
+    std::unique_ptr<Pipeline> old_pipeline;
+    {
+        std::lock_guard<std::mutex> lk(channels_mutex_);
+        if (shutting_down_.load()) {
+            LOG_WARN("[{}] soft recover: shutting down, skip", name);
+            return false;
+        }
+        // 防重入：如果该通道正在重启中，直接返回失败
+        if (restarting_channels_.count(name) > 0) {
+            LOG_WARN("[{}] soft recover: already in progress, skip", name);
+            return false;
+        }
 
-    // 先移出旧实例：旧 Pipeline 持有 V4L2 设备 fd，必须在新 Prepare 之前
+        // 按通道名定位 Pipeline 槽位。
+        // 注意：槽位里的指针允许为空 —— 上一次重建失败后槽位就是空的，
+        // 这里必须仍能命中并按"从头重建"处理，否则后续重试会永远报
+        // "pipeline instance not found"，3 次重试退化成 1 次即升级重启。
+        slot = pipelines_.size();
+        for (size_t i = 0; i < pipeline_names_.size(); ++i) {
+            if (pipeline_names_[i] == name) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == pipelines_.size()) {
+            LOG_ERROR("[{}] soft recover: pipeline instance not found", name);
+            return false;
+        }
+
+        restarting_channels_.insert(name);
+        ++restarts_inflight_;
+        old_pipeline = std::move(pipelines_[slot]);
+    }
+
+    // 作用域退出时归还重入标记与在途计数
+    struct RestartGuard {
+        Application* app;
+        std::string  name;
+        ~RestartGuard() {
+            std::lock_guard<std::mutex> lk(app->channels_mutex_);
+            app->restarting_channels_.erase(name);
+            if (--app->restarts_inflight_ == 0) app->restarts_cv_.notify_all();
+        }
+    } restart_guard{this, name};
+
+    // 先停旧实例：旧 Pipeline 持有 V4L2 设备 fd，必须在新 Prepare 之前
     // 析构释放，否则新 VideoCapture Open 同一设备会报
     // VIDIOC_S_FMT failed: Device or resource busy
-    if (pipelines_[slot]) {
-        auto old_pipeline = std::move(pipelines_[slot]);
+    if (old_pipeline) {
+        LOG_WARN("[{}] soft recover: stopping and restarting channel", name);
         old_pipeline->Stop();
-        LOG_INFO("[{}] soft recover: pipeline stopped, rebuilding...", name);
         old_pipeline.reset();  // 立即析构 → VideoCapture 析构 → close(fd_)
+        LOG_INFO("[{}] soft recover: pipeline stopped, rebuilding...", name);
     } else {
         LOG_WARN("[{}] soft recover: no live pipeline instance, rebuilding from scratch", name);
+    }
+
+    if (shutting_down_.load()) {
+        LOG_WARN("[{}] soft recover: shutting down before rebuild, abort", name);
+        return false;
     }
 
     // 重新创建 Pipeline
@@ -622,24 +649,33 @@ bool Application::RestartChannel(const std::string& name) {
     // Prepare（Open + Init + 启动下游）
     if (!new_pipeline->Prepare(cfg)) {
         LOG_ERROR("[{}] soft recover: Prepare failed, will retry from scratch", name);
-        restarting_channels_.erase(name);
         return false;  // 槽位保持为空，下一次调用会按"从头重建"处理
     }
     // 重启后始终 StartSources（USB 必须立即 StreamOn 保持活跃，
     // 门控通过 SetStreamGate 拦截 Push 即可，不需要 Stop 相机）
     if (!new_pipeline->StartSources()) {
         LOG_ERROR("[{}] soft recover: StartSources failed, will retry from scratch", name);
-        restarting_channels_.erase(name);
         return false;
     }
+
+    // 短锁提交：若期间已开始退出，则丢弃新实例
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lk(channels_mutex_);
+        if (!shutting_down_.load() && slot < pipelines_.size()) {
+            pipelines_[slot] = std::move(new_pipeline);
+            committed = true;
+        }
+    }
+    if (!committed) {
+        LOG_WARN("[{}] soft recover: shutdown in progress, discard rebuilt channel", name);
+        new_pipeline->Stop();
+        return false;
+    }
+
     // 重启成功，恢复监控并重置超时计数
     watchdog_.ResumeStream(name);
-    LOG_INFO("[{}] soft recover: restarted, Push gated by stream_active", name);
-
-    // 替换旧实例
-    pipelines_[slot] = std::move(new_pipeline);
-    restarting_channels_.erase(name);
-    LOG_INFO("[{}] soft recover: channel restarted successfully", name);
+    LOG_INFO("[{}] soft recover: channel restarted successfully, Push gated by stream_active", name);
     return true;
 }
 
@@ -817,6 +853,9 @@ void Application::CommandLoop() {
 void Application::WaitExit() {
     LOG_INFO("All {} channel(s) running. Press Ctrl+C to stop.", pipelines_.size());
 
+    // DVS SDK 的具名 logger 可能到初始化后期才创建，这里再挂一次文件 sink（幂等）
+    Logger::attachToRegisteredLoggers();
+
     // 启动心跳线程
     heartbeat_running_.store(true);
     heartbeat_thread_ = std::thread(&Application::HeartbeatLoop, this);
@@ -923,6 +962,9 @@ void Application::CheckMaintenanceReboot(int64_t cma_free_kb, int& cma_low_sampl
 }
 
 void Application::Shutdown() {
+    // 0. 禁止新的通道重建，并等待已开始的恢复收尾
+    shutting_down_.store(true);
+
     // 1. 先停独立后台线程与看门狗（停止软恢复回调的触发源）
     heartbeat_running_.store(false);
     if (heartbeat_thread_.joinable()) {
@@ -935,6 +977,14 @@ void Application::Shutdown() {
     }
 
     watchdog_.Stop();
+
+    // 看门狗 worker 已 join；这里兜底等待极少数在途重建结束（例如外部直接调用）
+    {
+        std::unique_lock<std::mutex> lk(channels_mutex_);
+        restarts_cv_.wait_for(lk, std::chrono::seconds(30), [this] {
+            return restarts_inflight_ == 0;
+        });
+    }
 
     // 2. 先停采集/编码/发送线程：此时 detector_scheduler_ 仍存活，
     //    采集线程访问 stream_active / det_queue 是安全的。
