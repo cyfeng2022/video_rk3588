@@ -1,5 +1,4 @@
-# 构建产物
-build/
+# 构建产物（build 目录按要求提交）
 __pycache__/
 *.pyc
 

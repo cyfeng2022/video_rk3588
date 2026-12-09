@@ -1,0 +1,134 @@
+{
+    "log": {
+        "enable_console": true,
+        "enable_file": true,
+        "file_path": "./logs/video_streamer.log",
+        "max_file_size_mb": 50,
+        "max_files": 5,
+        "log_level": "info"
+    },
+    "watchdog": {
+        "enabled": true,
+        "timeout_seconds": 10,
+        "device_path": "/dev/watchdog0",
+        "use_hw_watchdog": false
+    },
+    "heartbeat": {
+        "interval_seconds": 60,
+        "port": 5002,
+        "device_id": "SN00002"
+    },
+    "remote_command": {
+        "enabled": true,
+        "port": 9091,
+        "token": ""
+    },
+    "maintenance_reboot": {
+        "enabled": true,
+        "cma_threshold_mb": 5,
+        "cma_persist_sec": 60,
+        "window_start_hour": 2,
+        "window_end_hour": 3
+    },
+    "detection": {
+        "enabled": false,
+        "mode": "event_count",
+        "model_path": "./yolov5s.rknn",
+        "confidence_threshold": 0.5,
+        "event_count_threshold": 900000,
+        "target_persist_sec": 1,
+        "no_target_persist_sec": 10
+    },
+    "network": {
+        "server_ip": "192.168.101.14",
+        "server_ip2": "",
+        "servers": [""],
+        "port_base": 6000,
+        "port_stride": 2,
+        "transport": "udp",
+        "backend": "gst"
+    },
+    "channels": [
+        {
+            "name": "dvs_camera",
+            "enabled": false,
+            "type": "dvs",
+            "dvs": {
+                "mock": false,
+                "mock_events_per_sec": 9000000,
+                "mode": "async",
+                "serial": "",
+                "vid": "04b5",
+                "pid": "0001",
+                "event_rate_threshold": 0.05,
+                "sync_batch_time_us": 1000,
+                "width": 1280,
+                "height": 720,
+                "fps": 30,
+                "output_format": "bgr",
+                "pool_size": 4,
+                "event_batch": "512K",
+                "max_buffer_events": "4M",
+                "render_mode": "red_green",
+                "render_brightness": 20,
+                "enable_transform": false,
+                "calib_path": "./dvs_to_ir_calibration.json",
+                "snapshot_enabled": false,
+                "snapshot_path": "./dvs_snapshots_01",
+                "snapshot_quality": 90
+            },
+            "encoder": {
+                "bitrate": 15000000,
+                "gop": 15,
+                "rc_mode": "avbr",
+                "profile": "main",
+                "level": 4.0,
+                "qp_init": 18,
+                "low_latency": true,
+                "trans8x8_enable": false
+            },
+            "network": {
+                "port_offset": 0
+            },
+            "queue_cap": 3,
+            "reconnect": {
+                "strategy": "auto",
+                "no_event_threshold": 300,
+                "max_reconnect": 1,
+                "reconnect_delay_s": 2
+            }
+        },
+        {
+            "name": "usb_camera",
+            "enabled": true,
+            "type": "v4l2",
+            "v4l2": {
+                "device": "/dev/v4l/by-id/usb-Generic_USB_Camera_YHTek-video-index0",
+                "width": 1280,
+                "height": 480,
+                "fps": 30,
+                "format": "yuyv"
+            },
+            "encoder": {
+                "bitrate": 4000000,
+                "gop": 30,
+                "rc_mode": "cbr",
+                "profile": "high",
+                "level": 3.0,
+                "qp_init": 26,
+                "low_latency": true
+            },
+            "network": {
+                "port_offset": 1
+            },
+            "queue_cap": 3,
+            "reconnect": {
+                "strategy": "auto",
+                "select_timeout_ms": 200,
+                "timeout_threshold": 15,
+                "max_reconnect": 1,
+                "reconnect_delay_s": 2
+            }
+        }
+    ]
+}
